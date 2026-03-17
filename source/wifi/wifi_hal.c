@@ -2126,11 +2126,6 @@ INT wifi_getZeroDFSState(UINT radioIndex, BOOL* enable, BOOL* precac) {
    return RETURN_OK;
 }
 
-INT wifi_getApWpsConfigurationState(INT apIndex, CHAR* output_string) {
-
-   return RETURN_OK;
-}
-
 INT wifi_getApSecurity(INT ap_index, wifi_vap_security_t* security) {
 
    return RETURN_OK;
