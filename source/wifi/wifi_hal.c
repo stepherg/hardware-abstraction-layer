@@ -18,33 +18,9 @@
 */
 
 /**********************************************************************
-
-    module: wifi_hal.c
-
-        For CCSP Component:  Wifi_Provisioning_and_management
-
-    ---------------------------------------------------------------
-
-    description:
-
-        This sample implementation file gives the function call prototypes and 
-        structure definitions used for the RDK-Broadband 
-        Wifi hardware abstraction layer
-
-     
-    ---------------------------------------------------------------
-
-    environment:
-
-        This HAL layer is intended to support Wifi drivers 
-        through an open API.  
-
-    ---------------------------------------------------------------
-
-    author:
-
-        zhicheng_qiu@cable.comcast.com 
-
+    module: wifi_hal. Docker / simulation stub implementationc  
+    All getters return sensible defaults; all setters store into per-radio /
+    per-AP in-memory state so that a subsequent get reflects the set value.
 **********************************************************************/
 
 #ifndef _GNU_SOURCE
@@ -53,3392 +29,2303 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "wifi_hal.h"
-#include "safec_lib.h"
 
-#ifndef AP_PREFIX
-#define AP_PREFIX	"ath"
+/* ------------------------------------------------------------------ */
+/*  Build-time guards                                                  */
+/* ------------------------------------------------------------------ */
+#ifndef WIFI_HAL_MAJOR_VERSION
+#define WIFI_HAL_MAJOR_VERSION   2
+#endif
+#ifndef WIFI_HAL_MINOR_VERSION
+#define WIFI_HAL_MINOR_VERSION   2
+#endif
+#ifndef WIFI_HAL_MAINTENANCE_VERSION
+#define WIFI_HAL_MAINTENANCE_VERSION 1
 #endif
 
-#ifndef RADIO_PREFIX
-#define RADIO_PREFIX	"wifi"
+#ifndef RETURN_OK
+#define RETURN_OK  0
+#endif
+#ifndef RETURN_ERR
+#define RETURN_ERR -1
 #endif
 
-INT wifi_setRadioStatsEnable(INT radioIndex, BOOL enable)
+/* ------------------------------------------------------------------ */
+/*  Simulation limits                                                  */
+/* ------------------------------------------------------------------ */
+#define SIM_MAX_RADIOS  3
+#define SIM_MAX_APS     24
+
+/* ------------------------------------------------------------------ */
+/*  Per-radio state                                                    */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    BOOL    enabled;
+    BOOL    status;         /* operational up/down */
+    ULONG   channel;
+    CHAR    countryCode[8];
+    CHAR    channelBandwidth[16];
+    CHAR    guardInterval[16];
+    CHAR    extChannel[8];
+    ULONG   transmitPower;
+    INT     mcs;
+    UINT    beaconPeriod;
+    INT     carrierSenseThreshold;
+    BOOL    dfsEnable;
+    BOOL    dcsEnable;
+    CHAR    dcsChannelPool[256];
+    INT     dcsScanInterval;
+    INT     dcsScanDwell;
+    BOOL    autoChannel;
+    BOOL    ieee80211hEnabled;
+    BOOL    amsdueEnable;
+    BOOL    rdgEnable;            /* Reverse Direction Grant */
+    BOOL    declineBARequest;
+    BOOL    autoBlockAck;
+    BOOL    greenfieldEnable;
+    BOOL    igmpSnooping;
+    BOOL    statsEnable;
+    BOOL    stbcEnable;
+    BOOL    excludeDfs;
+    INT     txChainMask;
+    INT     rxChainMask;
+    ULONG   uplTime;              /* seconds since "start" */
+    ULONG   resetCount;
+    ULONG   dfsPeriod;
+    ULONG   autoChRefreshPeriod;
+    CHAR    standard[32];         /* "n" or "ac" or "ax" */
+    CHAR    operDataRates[128];
+    CHAR    basicDataRates[128];
+    INT     bandUtilization;      /* % */
+    BOOL    statsRadioEnable;
+    INT     buThreshold;          /* band steering */
+    INT     rssiThreshold;        /* band steering */
+    INT     phyRateThreshold;     /* band steering */
+    INT     overloadInactiveTime;
+    INT     idleInactiveTime;
+    ULONG   channelWeights;
+    wifi_radioTrafficStatsMeasure_t trafficMeasure;
+    BOOL    radiusAcctEnable;
+    CHAR    atmMwwWeight[32];
+} sim_radio_t;
+
+/* ------------------------------------------------------------------ */
+/*  Per-AP state                                                       */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    BOOL    enabled;
+    BOOL    ssidEnabled;
+    CHAR    ssid[64];
+    CHAR    beaconType[32];
+    CHAR    beaconRate[32];
+    CHAR    wpaEncMode[32];
+    CHAR    secModeEnabled[32];
+    CHAR    preSharedKey[128];
+    CHAR    keyPassphrase[128];
+    CHAR    mfpConfig[32];
+    BOOL    ssidAdvertise;
+    BOOL    wmmEnable;
+    BOOL    wmmUapsd;
+    BOOL    isolation;
+    UINT    retryLimit;
+    UINT    maxAssocDevices;
+    UINT    hwmThreshold;
+    UINT    hwmReached;
+    UINT    hwm;
+    INT     radioIndex;
+    INT     vlanId;
+    CHAR    bridgeName[32];
+    CHAR    bridgeIP[32];
+    CHAR    bridgeSubnet[32];
+    BOOL    wpsEnable;
+    CHAR    wpsConfigMethods[64];
+    ULONG   wpsPin;
+    INT     aclFilterMode;        /* 0=off 1=whitelist 2=blacklist */
+    CHAR    aclDevices[4096];     /* newline-separated MACs */
+    UINT    aclDeviceNum;
+    CHAR    radiusIP[64];
+    UINT    radiusPort;
+    CHAR    radiusSecret[64];
+    CHAR    radiusIP2[64];
+    UINT    radiusPort2;
+    CHAR    radiusSecret2[64];
+    wifi_radius_setting_t radiusSettings;
+    CHAR    acctIP[64];
+    UINT    acctPort;
+    CHAR    acctSecret[64];
+    CHAR    acctIP2[64];
+    UINT    acctPort2;
+    CHAR    acctSecret2[64];
+    INT     mgmtPowerControl;     /* dBm */
+    INT     dtimInterval;
+    INT     beaconInterval;
+    BOOL    bssTransitionActivate;
+    BOOL    neighborReportActivate;
+    INT     csaDeauth;
+    INT     wpaRekeyInterval;
+    ULONG   highWatermarkDate;
+} sim_ap_t;
+
+/* ------------------------------------------------------------------ */
+/*  Band steering global state                                         */
+/* ------------------------------------------------------------------ */
+static BOOL  g_bsEnable = FALSE;
+static CHAR  g_bsApGroup[256] = "0,1";
+
+/* ------------------------------------------------------------------ */
+/*  Callback registrations (fire-and-forget stubs)                    */
+/* ------------------------------------------------------------------ */
+static wifi_newApAssociatedDevice_callback  g_newAssoc_cb  = NULL;
+static wifi_apDeAuthEvent_callback          g_deAuth_cb    = NULL;
+static wifi_apDisassociatedDevice_callback  g_disassoc_cb  = NULL;
+static wifi_chan_eventCB_t                  g_chanEvent_cb = NULL;
+
+/* ------------------------------------------------------------------ */
+/*  Global state tables                                                */
+/* ------------------------------------------------------------------ */
+static sim_radio_t g_radio[SIM_MAX_RADIOS];
+static sim_ap_t    g_ap[SIM_MAX_APS];
+static int         g_initialized = 0;
+
+/* ------------------------------------------------------------------ */
+/*  Defaults helpers                                                   */
+/* ------------------------------------------------------------------ */
+static const ULONG  default_channel[SIM_MAX_RADIOS] = {6, 36, 1};
+static const char  *default_standard[SIM_MAX_RADIOS] = {"n", "ac", "ax"};
+static const ULONG  default_txpower[SIM_MAX_RADIOS]  = {100, 100, 100};
+
+static void sim_init_defaults(void)
 {
+    int i;
+    for (i = 0; i < SIM_MAX_RADIOS; i++) {
+        sim_radio_t *r = &g_radio[i];
+        r->enabled          = FALSE;
+        r->status           = FALSE;
+        r->channel          = default_channel[i];
+        snprintf(r->countryCode, sizeof(r->countryCode), "US");
+        snprintf(r->channelBandwidth, sizeof(r->channelBandwidth), "20MHz");
+        snprintf(r->guardInterval, sizeof(r->guardInterval), "Auto");
+        snprintf(r->extChannel, sizeof(r->extChannel), "Auto");
+        r->transmitPower    = default_txpower[i];
+        r->mcs              = -1; /* auto */
+        r->beaconPeriod     = 100;
+        r->carrierSenseThreshold = -95;
+        r->dfsEnable        = FALSE;
+        r->dcsEnable        = FALSE;
+        snprintf(r->dcsChannelPool, sizeof(r->dcsChannelPool), "");
+        r->dcsScanInterval  = 1800;
+        r->dcsScanDwell     = 100;
+        r->autoChannel      = TRUE;
+        r->ieee80211hEnabled = FALSE;
+        r->amsdueEnable     = TRUE;
+        r->rdgEnable        = TRUE;
+        r->declineBARequest = FALSE;
+        r->autoBlockAck     = TRUE;
+        r->greenfieldEnable = FALSE;
+        r->igmpSnooping     = FALSE;
+        r->statsEnable      = FALSE;
+        r->stbcEnable       = FALSE;
+        r->excludeDfs       = FALSE;
+        r->txChainMask      = 3;
+        r->rxChainMask      = 3;
+        r->uplTime          = 0;
+        r->resetCount       = 0;
+        r->dfsPeriod        = 1800;
+        r->autoChRefreshPeriod = 300;
+        snprintf(r->standard, sizeof(r->standard), "%s", default_standard[i]);
+        snprintf(r->operDataRates,  sizeof(r->operDataRates),  "6,9,12,18,24,36,48,54");
+        snprintf(r->basicDataRates, sizeof(r->basicDataRates), "1,2,5.5,11");
+        r->bandUtilization  = 0;
+        r->statsRadioEnable = FALSE;
+        r->buThreshold      = 75;
+        r->rssiThreshold    = -75;
+        r->phyRateThreshold = 6000;
+        r->overloadInactiveTime = 10;
+        r->idleInactiveTime     = 10;
+        r->channelWeights   = 0;
+        r->radiusAcctEnable = FALSE;
+        snprintf(r->atmMwwWeight, sizeof(r->atmMwwWeight), "0");
+    }
+
+    for (i = 0; i < SIM_MAX_APS; i++) {
+        sim_ap_t *a = &g_ap[i];
+        a->enabled          = FALSE;
+        a->ssidEnabled      = FALSE;
+        snprintf(a->ssid, sizeof(a->ssid), "SimSSID_%d", i);
+        snprintf(a->beaconType, sizeof(a->beaconType), "WPAand11i");
+        snprintf(a->beaconRate, sizeof(a->beaconRate), "6Mbps");
+        snprintf(a->wpaEncMode, sizeof(a->wpaEncMode), "AESEncryption");
+        snprintf(a->secModeEnabled, sizeof(a->secModeEnabled), "None");
+        snprintf(a->preSharedKey, sizeof(a->preSharedKey), "");
+        snprintf(a->keyPassphrase, sizeof(a->keyPassphrase), "");
+        snprintf(a->mfpConfig, sizeof(a->mfpConfig), "Disabled");
+        a->ssidAdvertise    = TRUE;
+        a->wmmEnable        = TRUE;
+        a->wmmUapsd         = TRUE;
+        a->isolation        = FALSE;
+        a->retryLimit       = 8;
+        a->maxAssocDevices  = 50;
+        a->hwmThreshold     = 50;
+        a->hwmReached       = 0;
+        a->hwm              = 0;
+        a->radioIndex       = (i < 8) ? 0 : (i < 16) ? 1 : 2;
+        a->vlanId           = 100;
+        snprintf(a->bridgeName, sizeof(a->bridgeName), "brlan0");
+        snprintf(a->bridgeIP, sizeof(a->bridgeIP), "10.0.0.1");
+        snprintf(a->bridgeSubnet, sizeof(a->bridgeSubnet), "255.255.255.0");
+        a->wpsEnable        = FALSE;
+        snprintf(a->wpsConfigMethods, sizeof(a->wpsConfigMethods), "PushButton,PIN");
+        a->wpsPin           = 12345670;
+        a->aclFilterMode    = 0;
+        snprintf(a->aclDevices, sizeof(a->aclDevices), "");
+        a->aclDeviceNum     = 0;
+        snprintf(a->radiusIP, sizeof(a->radiusIP), "0.0.0.0");
+        a->radiusPort       = 1812;
+        snprintf(a->radiusSecret, sizeof(a->radiusSecret), "");
+        snprintf(a->radiusIP2, sizeof(a->radiusIP2), "0.0.0.0");
+        a->radiusPort2      = 1812;
+        snprintf(a->radiusSecret2, sizeof(a->radiusSecret2), "");
+        memset(&a->radiusSettings, 0, sizeof(a->radiusSettings));
+        snprintf(a->acctIP, sizeof(a->acctIP), "0.0.0.0");
+        a->acctPort         = 1813;
+        snprintf(a->acctSecret, sizeof(a->acctSecret), "");
+        snprintf(a->acctIP2, sizeof(a->acctIP2), "0.0.0.0");
+        a->acctPort2        = 1813;
+        snprintf(a->acctSecret2, sizeof(a->acctSecret2), "");
+        a->mgmtPowerControl = 0;
+        a->dtimInterval     = 1;
+        a->beaconInterval   = 100;
+        a->bssTransitionActivate   = FALSE;
+        a->neighborReportActivate  = FALSE;
+        a->csaDeauth               = 0;
+        a->wpaRekeyInterval        = 86400;
+        a->highWatermarkDate       = 0;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Validation helpers                                                 */
+/* ------------------------------------------------------------------ */
+static inline int valid_radio(INT i) { return (i >= 0 && i < SIM_MAX_RADIOS); }
+static inline int valid_ap(INT i)    { return (i >= 0 && i < SIM_MAX_APS); }
+
+/* ------------------------------------------------------------------ */
+/*  HAL lifecycle                                                      */
+/* ------------------------------------------------------------------ */
+INT wifi_getHalVersion(CHAR *output_string)
+{
+    if (!output_string) return RETURN_ERR;
+    snprintf(output_string, 64, "%d.%d.%d",
+             WIFI_HAL_MAJOR_VERSION, WIFI_HAL_MINOR_VERSION,
+             WIFI_HAL_MAINTENANCE_VERSION);
     return RETURN_OK;
 }
 
-INT wifi_getApSecurityMFPConfig(INT apIndex, CHAR *output_string)
+INT wifi_factoryReset(void)
 {
-    return RETURN_ERR;
-}
-
-INT wifi_getRadioSupportedDataTransmitRates(INT wlanIndex,CHAR *output)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_setRadioOperationalDataTransmitRates(INT wlanIndex,CHAR *output)
-{
+    sim_init_defaults();
     return RETURN_OK;
 }
 
-INT wifi_setApBeaconRate(INT radioIndex,CHAR *beaconRate)
+INT wifi_factoryResetRadios(void)
 {
+    int i;
+    for (i = 0; i < SIM_MAX_RADIOS; i++) {
+        sim_radio_t *r = &g_radio[i];
+        r->enabled = FALSE; r->channel = default_channel[i];
+        r->transmitPower = default_txpower[i];
+    }
     return RETURN_OK;
 }
 
-INT wifi_setLED(INT radioIndex, BOOL enable)
+INT wifi_factoryResetRadio(int radioIndex)
 {
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].enabled = FALSE;
+    g_radio[radioIndex].channel = default_channel[radioIndex];
     return RETURN_OK;
 }
 
 INT wifi_factoryResetAP(int apIndex)
 {
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    sim_ap_t *a = &g_ap[apIndex];
+    a->enabled = FALSE;
+    snprintf(a->ssid, sizeof(a->ssid), "SimSSID_%d", apIndex);
+    snprintf(a->secModeEnabled, sizeof(a->secModeEnabled), "None");
     return RETURN_OK;
 }
 
-INT wifi_restartHostApd()
-{
-    return RETURN_OK;
-}
-
-INT wifi_getRadioOperationalDataTransmitRates(INT wlanIndex,CHAR *output)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_setApSecurityMFPConfig(INT apIndex, CHAR *MfpConfig)
-{
-    return RETURN_OK;
-}
-
-INT wifi_getApInactiveAssociatedDeviceDiagnosticResult(char *filename,wifi_associated_dev3_t **associated_dev_array, UINT *output_array_size)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_getApAssociatedClientDiagnosticResult(INT apIndex, char *mac_addr, wifi_associated_dev3_t *dev_conn)
-{
-    return RETURN_ERR;
-}
-
-void GetInterfaceName(char *interface_name, char *conf_file)
-{
-}
-
-INT wifi_setApDTIMInterval(INT apIndex, INT dtimInterval)
-{
-    return RETURN_OK;
-}
-
-void wifi_newApAssociatedDevice_callback_register(wifi_newApAssociatedDevice_callback callback_proc)
-{
-}
-
-INT wifi_getApBasicAuthenticationMode(INT apIndex, CHAR *authMode)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_getRadioBandUtilization (INT radioIndex, INT *output_percentage)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_getRadioTransmitPowerSupported(INT radioIndex, CHAR *output_list)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_getRadioAutoChannelEnable(INT radioIndex, BOOL *output_bool)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_setPreferPrivateConnection(BOOL enable)
-{
-    return RETURN_OK;
-}
-
-INT wifi_setBSSTransitionActivation(UINT apIndex, BOOL activate)
-{
-    return RETURN_OK;
-}
-
-INT wifi_getApAssociatedDeviceDiagnosticResult3(INT apIndex, wifi_associated_dev3_t **associated_dev_array, UINT *output_array_size)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_switchBand(char *interface_name, INT radioIndex, char *freqBand)
-{
-    return RETURN_OK;
-}
-
-static int _syscmd(char *cmd, char *retBuf, int retBufSize)
-{
-    FILE *f;
-    char *ptr = retBuf;
-	int bufSize=retBufSize, bufbytes=0, readbytes=0;
-
-    if((f = popen(cmd, "r")) == NULL) {
-        printf("popen %s error\n", cmd);
-        return -1;
-    }
-
-    while(!feof(f))
-    {
-        *ptr = 0;
-		if(bufSize>=128) {
-			bufbytes=128;
-		} else {
-			bufbytes=bufSize-1;
-		}
-
-		if (fgets(ptr,bufbytes,f) == NULL)
-			readbytes = 0;
-		else
-			readbytes = strlen(ptr);
-
-        if( readbytes== 0)        
-            break;
-        bufSize-=readbytes;
-        ptr += readbytes;
-    }
-    pclose(f);
-	retBuf[retBufSize-1]=0;
-    return 0;
-}
-
-/**********************************************************************************
- *
- *  Wifi Subsystem level function prototypes 
- *
-**********************************************************************************/
-//---------------------------------------------------------------------------------------------------
-//Wifi system api
-//Get the wifi hal version in string, eg "2.0.0".  WIFI_HAL_MAJOR_VERSION.WIFI_HAL_MINOR_VERSION.WIFI_HAL_MAINTENANCE_VERSION
-INT wifi_getHalVersion(CHAR *output_string)   //RDKB   
-{
-	errno_t rc = -1;
-	rc = sprintf_s(output_string, 64, "%d.%d.%d", WIFI_HAL_MAJOR_VERSION, WIFI_HAL_MINOR_VERSION, WIFI_HAL_MAINTENANCE_VERSION);
-	if(rc < EOK)
-	{
-		ERR_CHK(rc);
-	}
-	return RETURN_OK;
-}
-
-
-/* wifi_factoryReset() function */
-/**
-* Description:
-*  Resets Implementation specifics may dictate some functionality since 
-*  different hardware implementations may have different requirements.
-* Parameters :None
-*
-* @return The status of the operation.
-* @retval RETURN_OK if successful.
-* @retval RETURN_ERR if any error is detected
-*
-* @execution Synchronous.
-* @sideeffect None.
-*
-* @note This function must not suspend and must not invoke any blocking system
-* calls. It should probably just send a message to a driver event handler task.
-*
-*/
-INT wifi_factoryReset()
-{
-	//TODO: clears internal variables to implement a factory reset of the Wi-Fi subsystem
-	return RETURN_OK;
-}
-
-/* wifi_factoryResetRadios() function */
-/**
-
-* Description:
-*  Resets Implementation specifics may dictate some functionality since 
-*  different hardware implementations may have different requirements.
-*  Parameters : None
-*
-
-* @return The status of the operation.
-* @retval RETURN_OK if successful.
-* @retval RETURN_ERR if any error is detected
-*
-* @execution Synchronous.
-
-* @sideeffect None.
-*
-* @note This function must not suspend and must not invoke any blocking system
-* calls. It should probably just send a message to a driver event handler task.
-*
-*/
-INT wifi_factoryResetRadios()
-{	
-	//TODO:Restore all radio parameters without touch access point parameters
-	return RETURN_OK;
-}
-
-
-/* wifi_factoryResetRadio() function */
-/**
-
-* Description:
-*  Resets Implementation specifics may dictate some functionality since 
-*  different hardware implementations may have different requirements.
-*  Parameters : None
-*
-
-* @return The status of the operation.
-* @retval RETURN_OK if successful.
-* @retval RETURN_ERR if any error is detected
-*
-* @execution Synchronous.
-
-* @sideeffect None.
-*
-* @note This function must not suspend and must not invoke any blocking system
-* calls. It should probably just send a message to a driver event handler task.
-*
-*/
-INT wifi_factoryResetRadio(int radioIndex) 	//RDKB
-{
-	//TODO:Restore selected radio parameters without touch access point parameters
-	return RETURN_OK;
-}
-
-/* wifi_initRadio() function */
-/**
-* Description: This function call initializes the specified radio.
-*  Implementation specifics may dictate the functionality since 
-*  different hardware implementations may have different initilization requirements.
-* Parameters : radioIndex - The index of the radio. First radio is index 0. 2nd radio is index 1   - type INT
-*
-* @return The status of the operation.
-* @retval RETURN_OK if successful.
-* @retval RETURN_ERR if any error is detected
-*
-* @execution Synchronous.
-* @sideeffect None.
-*
-* @note This function must not suspend and must not invoke any blocking system
-* calls. It should probably just send a message to a driver event handler task.
-*
-*/
 INT wifi_initRadio(INT radioIndex)
 {
-  //TODO: Initializes the wifi subsystem (for specified radio)
-
-  return RETURN_OK;
-}
-
-// Initializes the wifi subsystem (all radios)
-INT wifi_init (void)
-{
-    //TODO: Initializes the wifi subsystem
-
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].enabled = TRUE;
+    g_radio[radioIndex].status  = TRUE;
     return RETURN_OK;
 }
 
-/* wifi_reset() function */
-/**
-* Description: Resets the Wifi subsystem.  This includes reset of all AP varibles.
-*  Implementation specifics may dictate what is actualy reset since 
-*  different hardware implementations may have different requirements.
-* Parameters : None
-*
-* @return The status of the operation.
-* @retval RETURN_OK if successful.
-* @retval RETURN_ERR if any error is detected
-*
-* @execution Synchronous.
-* @sideeffect None.
-*
-* @note This function must not suspend and must not invoke any blocking system
-* calls. It should probably just send a message to a driver event handler task.
-*
-*/
-INT wifi_reset()
+INT wifi_init(void)
 {
-	//TODO: resets the wifi subsystem, deletes all APs
-  return RETURN_OK;
+    if (!g_initialized) {
+        sim_init_defaults();
+        g_initialized = 1;
+    }
+    return RETURN_OK;
 }
 
-/* wifi_down() function */
-/**
-* Description:
-*  Turns off transmit power to all radios.
-*  Implementation specifics may dictate some functionality since 
-*  different hardware implementations may have different requirements.
-* Parameters : None
-*
-* @return The status of the operation.
-* @retval RETURN_OK if successful.
-* @retval RETURN_ERR if any error is detected
-*
-* @execution Synchronous.
-* @sideeffect None.
-*
-* @note This function must not suspend and must not invoke any blocking system
-* calls. It should probably just send a message to a driver event handler task.
-*
-*/
-INT wifi_down()
+INT wifi_reset(void)
 {
-	//TODO: turns off transmit power for the entire Wifi subsystem, for all radios
-  return RETURN_OK;
+    sim_init_defaults();
+    g_initialized = 1;
+    return RETURN_OK;
 }
 
-
-/* wifi_createInitialConfigFiles() function */
-/**
-* Description:
-*  This function creates wifi configuration files.  The format
-*  and content of these files are implementation dependent.  This function call is 
-*  used to trigger this task if necessary. Some implementations may not need this 
-*  function. If an implementation does not need to create config files the function call can 
-*  do nothing and return RETURN_OK. 
-* Parameters :None
-*
-* @return The status of the operation.
-* @retval RETURN_OK if successful.
-* @retval RETURN_ERR if any error is detected
-*
-* @execution Synchronous.
-* @sideeffect None.
-*
-* @note This function must not suspend and must not invoke any blocking system
-* calls. It should probably just send a message to a driver event handler task.
-*
-*/
-INT wifi_createInitialConfigFiles()
+INT wifi_down(void)
 {
-	//TODO: creates initial implementation dependent configuration files that are later used for variable storage.  Not all implementations may need this function.  If not needed for a particular implementation simply return no-error (0)
-
-	return RETURN_OK;
+    int i;
+    for (i = 0; i < SIM_MAX_RADIOS; i++) g_radio[i].status = FALSE;
+    return RETURN_OK;
 }
 
-// outputs the country code to a max 64 character string
+INT wifi_createInitialConfigFiles(void)                   { return RETURN_OK; }
+INT wifi_restartHostApd(void)                             { return RETURN_OK; }
+INT wifi_startHostApd(void)                               { return RETURN_OK; }
+INT wifi_stopHostApd(void)                                { return RETURN_OK; }
+INT wifi_createHostApdConfig(INT apIndex, BOOL createWpsCfg) { return RETURN_OK; }
+INT wifi_applyRadioSettings(INT radioIndex)               { return RETURN_OK; }
+INT wifi_applySSIDSettings(INT ssidIndex)                 { return RETURN_OK; }
+INT wifi_createAp(INT apIndex, INT radioIndex, CHAR *essid, BOOL hideSsid) { return RETURN_OK; }
+INT wifi_deleteAp(INT apIndex)                            { return RETURN_OK; }
+
+/* ------------------------------------------------------------------ */
+/*  Radio count / number                                               */
+/* ------------------------------------------------------------------ */
+INT wifi_getRadioNumberOfEntries(ULONG *output)
+{
+    if (!output) return RETURN_ERR;
+    *output = SIM_MAX_RADIOS;
+    return RETURN_OK;
+}
+
+INT wifi_getSSIDNumberOfEntries(ULONG *output)
+{
+    if (!output) return RETURN_ERR;
+    *output = SIM_MAX_APS;
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Radio enable / status / name                                       */
+/* ------------------------------------------------------------------ */
+INT wifi_getRadioEnable(INT radioIndex, BOOL *output_bool)
+{
+    if (!output_bool || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_bool = g_radio[radioIndex].enabled;
+    return RETURN_OK;
+}
+
+INT wifi_setRadioEnable(INT radioIndex, BOOL enable)
+{
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].enabled = enable;
+    g_radio[radioIndex].status  = enable;
+    return RETURN_OK;
+}
+
+INT wifi_getRadioStatus(INT radioIndex, BOOL *output_bool)
+{
+    if (!output_bool || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_bool = g_radio[radioIndex].status;
+    return RETURN_OK;
+}
+
+INT wifi_getRadioIfName(INT radioIndex, CHAR *output_string)
+{
+    if (!output_string || !valid_radio(radioIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, "wlan%d", radioIndex);
+    return RETURN_OK;
+}
+
+INT wifi_getRadioMaxBitRate(INT radioIndex, CHAR *output_string)
+{
+    static const char *rates[] = {"300 Mb/s", "1.3 Gb/s", "2.4 Gb/s"};
+    if (!output_string || !valid_radio(radioIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, "%s", rates[radioIndex]);
+    return RETURN_OK;
+}
+
+INT wifi_getRadioSupportedFrequencyBands(INT radioIndex, CHAR *output_string)
+{
+    static const char *bands[] = {"2.4GHz", "5GHz", "6GHz"};
+    if (!output_string || !valid_radio(radioIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, "%s", bands[radioIndex]);
+    return RETURN_OK;
+}
+
+INT wifi_getRadioOperatingFrequencyBand(INT radioIndex, CHAR *output_string)
+{
+    static const char *bands[] = {"2.4GHz", "5GHz", "6GHz"};
+    if (!output_string || !valid_radio(radioIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, "%s", bands[radioIndex]);
+    return RETURN_OK;
+}
+
+INT wifi_getRadioSupportedStandards(INT radioIndex, CHAR *output_string)
+{
+    static const char *stds[] = {"b,g,n", "n,ac", "ax"};
+    if (!output_string || !valid_radio(radioIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, "%s", stds[radioIndex]);
+    return RETURN_OK;
+}
+
+INT wifi_getRadioStandard(INT radioIndex, CHAR *output_string,
+                          BOOL *gOnly, BOOL *nOnly, BOOL *acOnly)
+{
+    if (!output_string || !valid_radio(radioIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, "%s", g_radio[radioIndex].standard);
+    if (gOnly)  *gOnly  = FALSE;
+    if (nOnly)  *nOnly  = (radioIndex == 0);
+    if (acOnly) *acOnly = FALSE;
+    return RETURN_OK;
+}
+
+INT wifi_setRadioChannelMode(INT radioIndex, CHAR *channelMode,
+                             BOOL gOnlyFlag, BOOL nOnlyFlag, BOOL acOnlyFlag)
+{
+    if (!valid_radio(radioIndex) || !channelMode) return RETURN_ERR;
+    snprintf(g_radio[radioIndex].standard, sizeof(g_radio[0].standard), "%s", channelMode);
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Country code                                                       */
+/* ------------------------------------------------------------------ */
 INT wifi_getRadioCountryCode(INT radioIndex, CHAR *output_string)
 {
-	errno_t rc = -1;
-	if (NULL == output_string) {
-		return RETURN_ERR;
-	}
-	rc = strcpy_s(output_string, 64, "841");
-	ERR_CHK(rc);
-	return RETURN_OK;
+    if (!output_string) return RETURN_ERR;
+    int r = valid_radio(radioIndex) ? radioIndex : 0;
+    snprintf(output_string, 64, "%s", g_radio[r].countryCode);
+    return RETURN_OK;
 }
 
 INT wifi_setRadioCountryCode(INT radioIndex, CHAR *CountryCode)
 {
-	//Set wifi config. Wait for wifi reset to apply
-	return RETURN_OK;
+    if (!valid_radio(radioIndex) || !CountryCode) return RETURN_ERR;
+    snprintf(g_radio[radioIndex].countryCode,
+             sizeof(g_radio[0].countryCode), "%s", CountryCode);
+    return RETURN_OK;
 }
 
-/**********************************************************************************
- *
- *  Wifi radio level function prototypes
- *
-**********************************************************************************/
-
-//Get the total number of radios in this wifi subsystem
-INT wifi_getRadioNumberOfEntries(ULONG *output) //Tr181
+/* ------------------------------------------------------------------ */
+/*  Channel                                                            */
+/* ------------------------------------------------------------------ */
+INT wifi_getRadioPossibleChannels(INT radioIndex, CHAR *output_string)
 {
-	*output=2;
-	return RETURN_OK;
+    static const char *chans[] = {"1-11", "36,40,44,48,149,153,157,161", "1-233"};
+    if (!output_string || !valid_radio(radioIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, "%s", chans[radioIndex]);
+    return RETURN_OK;
 }
 
-//Get the total number of SSID entries in this wifi subsystem 
-INT wifi_getSSIDNumberOfEntries(ULONG *output) //Tr181
+INT wifi_getRadioChannelsInUse(INT radioIndex, CHAR *output_string)
 {
-	*output=16;
-	return RETURN_OK;
+    if (!output_string || !valid_radio(radioIndex)) return RETURN_ERR;
+    snprintf(output_string, 256, "%lu", (unsigned long)g_radio[radioIndex].channel);
+    return RETURN_OK;
 }
 
-//Get the Radio enable config parameter
-INT wifi_getRadioEnable(INT radioIndex, BOOL *output_bool)	//RDKB
+INT wifi_getRadioChannel(INT radioIndex, ULONG *output_ulong)
 {
-	if (NULL == output_bool) {
-		return RETURN_ERR;
-	} else {
-		*output_bool = FALSE;
-		return RETURN_OK;
-	}
+    if (!output_ulong || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_ulong = g_radio[radioIndex].channel;
+    return RETURN_OK;
 }
 
-//Set the Radio enable config parameter
-INT wifi_setRadioEnable(INT radioIndex, BOOL enable)		//RDKB
+INT wifi_setRadioChannel(INT radioIndex, ULONG channel)
 {
-	//Set wifi config. Wait for wifi reset to apply
-	return RETURN_OK;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].channel = channel;
+    return RETURN_OK;
 }
 
-//Get the Radio enable status
-INT wifi_getRadioStatus(INT radioIndex, BOOL *output_bool)	//RDKB
-{	
-	if (NULL == output_bool) {
-		return RETURN_ERR;
-	} else {
-		*output_bool = FALSE;
-		return RETURN_OK;
-	}
-}
-
-//Get the Radio Interface name from platform, eg "wifi0"
-INT wifi_getRadioIfName(INT radioIndex, CHAR *output_string) //Tr181
+INT wifi_setRadioAutoChannelEnable(INT radioIndex, BOOL enable)
 {
-	errno_t rc = -1;
-	if(radioIndex < 0 || radioIndex > 1)
-		return RETURN_ERR;
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	rc = sprintf_s(output_string, 64, "%s%d", RADIO_PREFIX, radioIndex);
-	if(rc < EOK)
-	{
-		ERR_CHK(rc);
-	}
-	return RETURN_OK;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].autoChannel = enable;
+    return RETURN_OK;
 }
 
-//Get the maximum PHY bit rate supported by this interface. eg: "216.7 Mb/s", "1.3 Gb/s"
-//The output_string is a max length 64 octet string that is allocated by the RDKB code.  Implementations must ensure that strings are not longer than this.
-INT wifi_getRadioMaxBitRate(INT radioIndex, CHAR *output_string)	//RDKB
+INT wifi_getRadioAutoChannelEnable(INT radioIndex, BOOL *output_bool)
 {
-	char cmd[64];
-    char buf[1024];
-	int apIndex;
-	errno_t rc = -1;
-	
-    if (NULL == output_string) 
-		return RETURN_ERR;
-	
-    apIndex=(radioIndex==0)?0:1;
-
-    rc = sprintf_s(cmd, sizeof(cmd), "iwconfig %s%d | grep \"Bit Rate\" | cut -d':' -f2 | cut -d' ' -f1,2", AP_PREFIX, apIndex);
-    if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd,buf, sizeof(buf));
-
-    rc = strcpy_s(output_string, 64, buf);
-    ERR_CHK(rc);
-	
-	return RETURN_OK;
+    if (!output_bool || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_bool = g_radio[radioIndex].autoChannel;
+    return RETURN_OK;
 }
 
-
-//Get Supported frequency bands at which the radio can operate. eg: "2.4GHz,5GHz"
-//The output_string is a max length 64 octet string that is allocated by the RDKB code.  Implementations must ensure that strings are not longer than this.
-INT wifi_getRadioSupportedFrequencyBands(INT radioIndex, CHAR *output_string)	//RDKB
+INT wifi_getRadioAutoChannelRefreshPeriodSupported(INT radioIndex, BOOL *output_bool)
 {
-	errno_t rc = -1;
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	rc = strcpy_s(output_string, 64, "2.4GHz,5GHz");
-	ERR_CHK(rc);
-	return RETURN_OK;
+    if (!output_bool) return RETURN_ERR;
+    *output_bool = TRUE;
+    return RETURN_OK;
 }
 
-//Get the frequency band at which the radio is operating, eg: "2.4GHz"
-//The output_string is a max length 64 octet string that is allocated by the RDKB code.  Implementations must ensure that strings are not longer than this.
-INT wifi_getRadioOperatingFrequencyBand(INT radioIndex, CHAR *output_string) //Tr181
+INT wifi_getRadioAutoChannelRefreshPeriod(INT radioIndex, ULONG *output_ulong)
 {
-	errno_t rc = -1;
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	rc = strcpy_s(output_string, 64, (radioIndex==0)?"2.4GHz":"5GHz");
-	ERR_CHK(rc);
-	return RETURN_OK;
+    if (!output_ulong || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_ulong = g_radio[radioIndex].autoChRefreshPeriod;
+    return RETURN_OK;
 }
 
-//Get the Supported Radio Mode. eg: "b,g,n"; "n,ac"
-//The output_string is a max length 64 octet string that is allocated by the RDKB code.  Implementations must ensure that strings are not longer than this.
-INT wifi_getRadioSupportedStandards(INT radioIndex, CHAR *output_string) //Tr181
+INT wifi_setRadioDfsRefreshPeriod(INT radioIndex, ULONG seconds)
 {
-	errno_t rc = -1;
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	rc = strcpy_s(output_string, 64, (radioIndex==0)?"b,g,n":"n,ac");
-	ERR_CHK(rc);
-	return RETURN_OK;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].dfsPeriod = seconds;
+    return RETURN_OK;
 }
 
-//Get the radio operating mode, and pure mode flag. eg: "ac"
-//The output_string is a max length 64 octet string that is allocated by the RDKB code.  Implementations must ensure that strings are not longer than this.
-INT wifi_getRadioStandard(INT radioIndex, CHAR *output_string, BOOL *gOnly, BOOL *nOnly, BOOL *acOnly)	//RDKB
+/* ------------------------------------------------------------------ */
+/*  Channel bandwidth / extension                                      */
+/* ------------------------------------------------------------------ */
+INT wifi_getRadioOperatingChannelBandwidth(INT radioIndex, CHAR *output_string)
 {
-	errno_t rc = -1;
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	if(radioIndex==0) {
-		rc = strcpy_s(output_string, 64, "n");		//"ht" needs to be translated to "n" or others
-		ERR_CHK(rc);
-		*gOnly=FALSE;
-		*nOnly=TRUE;
-		*acOnly=FALSE;
-	} else {
-		rc = strcpy_s(output_string, 64, "ac");		//"vht" needs to be translated to "ac"
-		ERR_CHK(rc);
-		*gOnly=FALSE;
-		*nOnly=FALSE;
-		*acOnly=FALSE;	
-	}
-	return RETURN_OK;
-
+    if (!output_string || !valid_radio(radioIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, "%s", g_radio[radioIndex].channelBandwidth);
+    return RETURN_OK;
 }
 
-//Set the radio operating mode, and pure mode flag. 
-INT wifi_setRadioChannelMode(INT radioIndex, CHAR *channelMode, BOOL gOnlyFlag, BOOL nOnlyFlag, BOOL acOnlyFlag)	//RDKB
+INT wifi_setRadioOperatingChannelBandwidth(INT radioIndex, CHAR *bandwidth)
 {
-	return RETURN_ERR;
+    if (!valid_radio(radioIndex) || !bandwidth) return RETURN_ERR;
+    snprintf(g_radio[radioIndex].channelBandwidth,
+             sizeof(g_radio[0].channelBandwidth), "%s", bandwidth);
+    return RETURN_OK;
 }
 
-
-//Get the list of supported channel. eg: "1-11"
-//The output_string is a max length 64 octet string that is allocated by the RDKB code.  Implementations must ensure that strings are not longer than this.
-INT wifi_getRadioPossibleChannels(INT radioIndex, CHAR *output_string)	//RDKB
+INT wifi_getRadioExtChannel(INT radioIndex, CHAR *output_string)
 {
-	errno_t rc = -1;
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	rc = strcpy_s(output_string, 64, (radioIndex==0)?"1-11":"36,40");
-	ERR_CHK(rc);
-	return RETURN_OK;
+    if (!output_string || !valid_radio(radioIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, "%s", g_radio[radioIndex].extChannel);
+    return RETURN_OK;
 }
 
-//Get the list for used channel. eg: "1,6,9,11"
-//The output_string is a max length 256 octet string that is allocated by the RDKB code.  Implementations must ensure that strings are not longer than this.
-INT wifi_getRadioChannelsInUse(INT radioIndex, CHAR *output_string)	//RDKB
+INT wifi_setRadioExtChannel(INT radioIndex, CHAR *string)
 {
-	errno_t rc = -1;
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	rc = strcpy_s(output_string, 256, (radioIndex==0)?"1,6,11":"36,40");
-	ERR_CHK(rc);
-	return RETURN_OK;
+    if (!valid_radio(radioIndex) || !string) return RETURN_ERR;
+    snprintf(g_radio[radioIndex].extChannel,
+             sizeof(g_radio[0].extChannel), "%s", string);
+    return RETURN_OK;
 }
 
-//Get the running channel number 
-INT wifi_getRadioChannel(INT radioIndex,ULONG *output_ulong)	//RDKB
+/* ------------------------------------------------------------------ */
+/*  Guard interval                                                     */
+/* ------------------------------------------------------------------ */
+INT wifi_getRadioGuardInterval(INT radioIndex, CHAR *output_string)
 {
-	char cmd[128]={0};
-	char buf[256]={0};
-	ULONG result;
-	INT apIndex;
-	errno_t rc = -1;
-	
-	if (NULL == output_ulong) 
-		return RETURN_ERR;
-		
-	apIndex=(radioIndex==0)?0:1;
-	
-
-	rc = sprintf_s(cmd, sizeof(cmd), "iwlist %s%d channel | grep Current | | cut -d'(' -f2 | cut -d')' -f1 | cut -d' ' -f2", AP_PREFIX, apIndex);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	_syscmd(cmd, buf, sizeof(buf));
-
-	result = 0;
-	if(strlen(buf)>=1)
-		result = atol(buf);
-	
-	if(result <= 0) {
-		//TODO: SSID is inactive, get channel from wifi config
-		//result = 0;		
-	}	
-
-	/*
-	   struct _COSA_DML_WIFI_RADIO_CFG is packed, so we can't rely on the elements
-	   within it being correctly aligned. Therefore memcpy into output_ulong,
-	   which is always safe to do.
-	*/
-	memcpy (output_ulong, &result, sizeof(*output_ulong));
-
-	return RETURN_OK;
+    if (!output_string || !valid_radio(radioIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, "%s", g_radio[radioIndex].guardInterval);
+    return RETURN_OK;
 }
 
-//Set the running channel number 
-INT wifi_setRadioChannel(INT radioIndex, ULONG channel)	//RDKB	//AP only
+INT wifi_setRadioGuardInterval(INT radioIndex, CHAR *string)
 {
-	//Set to wifi config only. Wait for wifi reset or wifi_pushRadioChannel to apply.
-	return RETURN_ERR;
+    if (!valid_radio(radioIndex) || !string) return RETURN_ERR;
+    snprintf(g_radio[radioIndex].guardInterval,
+             sizeof(g_radio[0].guardInterval), "%s", string);
+    return RETURN_OK;
 }
 
-//Enables or disables a driver level variable to indicate if auto channel selection is enabled on this radio
-//This "auto channel" means the auto channel selection when radio is up. (which is different from the dynamic channel/frequency selection (DFC/DCS))
-INT wifi_setRadioAutoChannelEnable(INT radioIndex, BOOL enable) //RDKB
+/* ------------------------------------------------------------------ */
+/*  MCS                                                                */
+/* ------------------------------------------------------------------ */
+INT wifi_getRadioMCS(INT radioIndex, INT *output_int)
 {
-	//Set to wifi config only. Wait for wifi reset to apply.
-	return RETURN_ERR;
+    if (!output_int || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_int = g_radio[radioIndex].mcs;
+    return RETURN_OK;
 }
 
-INT wifi_getRadioDCSSupported(INT radioIndex, BOOL *output_bool) 	//RDKB
+INT wifi_setRadioMCS(INT radioIndex, INT MCS)
 {
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	*output_bool=FALSE;
-	return RETURN_OK;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].mcs = MCS;
+    return RETURN_OK;
 }
 
-INT wifi_getRadioDCSEnable(INT radioIndex, BOOL *output_bool)		//RDKB
-{	
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	*output_bool=FALSE;
-	return RETURN_OK;
-}
-
-INT wifi_setRadioDCSEnable(INT radioIndex, BOOL enable)			//RDKB
-{	
-	//Set to wifi config only. Wait for wifi reset to apply.
-	return RETURN_ERR;
-}
-
-//Check if the driver support the Dfs
-INT wifi_getRadioDfsSupport(INT radioIndex, BOOL *output_bool) //Tr181
+/* ------------------------------------------------------------------ */
+/*  Transmit power                                                     */
+/* ------------------------------------------------------------------ */
+INT wifi_getRadioTransmitPower(INT radioIndex, ULONG *output_ulong)
 {
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	*output_bool=FALSE;	
-	return RETURN_OK;
+    if (!output_ulong || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_ulong = g_radio[radioIndex].transmitPower;
+    return RETURN_OK;
 }
 
-//The output_string is a max length 256 octet string that is allocated by the RDKB code.  Implementations must ensure that strings are not longer than this.
-//The value of this parameter is a comma seperated list of channel number
-INT wifi_getRadioDCSChannelPool(INT radioIndex, CHAR *output_pool)			//RDKB
+INT wifi_setRadioTransmitPower(INT radioIndex, ULONG TransmitPower)
 {
-	errno_t rc = -1;
-	if (NULL == output_pool) 
-		return RETURN_ERR;
-	rc = strcpy_s(output_pool, 256, "1,2,3,4,5,6,7,8,9,10,11");
-	ERR_CHK(rc);
-	return RETURN_OK;
-}
-
-INT wifi_setRadioDCSChannelPool(INT radioIndex, CHAR *pool)			//RDKB
-{
-	//Set to wifi config. And apply instantly.
-	return RETURN_OK;
-}
-
-INT wifi_getRadioDCSScanTime(INT radioIndex, INT *output_interval_seconds, INT *output_dwell_milliseconds)
-{
-	if (NULL == output_interval_seconds || NULL == output_dwell_milliseconds) 
-		return RETURN_ERR;
-	*output_interval_seconds=1800;
-	*output_dwell_milliseconds=40;
-	return RETURN_OK;
-}
-
-INT wifi_setRadioDCSScanTime(INT radioIndex, INT interval_seconds, INT dwell_milliseconds)
-{
-	//Set to wifi config. And apply instantly.
-	return RETURN_OK;
-}
-
-//Get the Dfs enable status
-INT wifi_getRadioDfsEnable(INT radioIndex, BOOL *output_bool)	//Tr181
-{
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	*output_bool=FALSE;	
-	return RETURN_OK;
-}
-
-//Set the Dfs enable status
-INT wifi_setRadioDfsEnable(INT radioIndex, BOOL enable)	//Tr181
-{
-	return RETURN_ERR;
-}
-
-//Check if the driver support the AutoChannelRefreshPeriod
-INT wifi_getRadioAutoChannelRefreshPeriodSupported(INT radioIndex, BOOL *output_bool) //Tr181
-{
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	*output_bool=FALSE;		//not support
-	return RETURN_OK;
-}
-
-//Get the ACS refresh period in seconds
-INT wifi_getRadioAutoChannelRefreshPeriod(INT radioIndex, ULONG *output_ulong) //Tr181
-{
-	if (NULL == output_ulong) 
-		return RETURN_ERR;
-	*output_ulong=300;	
-	return RETURN_OK;
-}
-
-//Set the ACS refresh period in seconds
-INT wifi_setRadioDfsRefreshPeriod(INT radioIndex, ULONG seconds) //Tr181
-{
-	return RETURN_ERR;
-}
-
-//Get the Operating Channel Bandwidth. eg "20MHz", "40MHz", "80MHz", "80+80", "160"
-//The output_string is a max length 64 octet string that is allocated by the RDKB code.  Implementations must ensure that strings are not longer than this.
-INT wifi_getRadioOperatingChannelBandwidth(INT radioIndex, CHAR *output_string) //Tr181
-{
-	errno_t rc = -1;
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	rc = strcpy_s(output_string, 64, (radioIndex==0)?"20MHz":"40MHz");
-	ERR_CHK(rc);
-	return RETURN_OK;
-}
-
-//Set the Operating Channel Bandwidth.
-INT wifi_setRadioOperatingChannelBandwidth(INT radioIndex, CHAR *bandwidth) //Tr181	//AP only
-{
-	return RETURN_ERR;
-}
-
-//Get the secondary extension channel position, "AboveControlChannel" or "BelowControlChannel". (this is for 40MHz and 80MHz bandwith only)
-//The output_string is a max length 64 octet string that is allocated by the RDKB code.  Implementations must ensure that strings are not longer than this.
-INT wifi_getRadioExtChannel(INT radioIndex, CHAR *output_string) //Tr181
-{
-	errno_t rc = -1;
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	rc = strcpy_s(output_string, 64, (radioIndex==0)?"":"BelowControlChannel");
-	ERR_CHK(rc);
-	return RETURN_OK;
-}
-
-//Set the extension channel.
-INT wifi_setRadioExtChannel(INT radioIndex, CHAR *string) //Tr181	//AP only
-{
-	return RETURN_ERR;
-}
-
-//Get the guard interval value. eg "400nsec" or "800nsec" 
-//The output_string is a max length 64 octet string that is allocated by the RDKB code.  Implementations must ensure that strings are not longer than this.
-INT wifi_getRadioGuardInterval(INT radioIndex, CHAR *output_string)	//Tr181
-{
-	errno_t rc = -1;
-	//save config and apply instantly
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	rc = strcpy_s(output_string, 64, (radioIndex==0)?"400nsec":"400nsec");
-	ERR_CHK(rc);
-	return RETURN_OK;
-}
-
-//Set the guard interval value. 
-INT wifi_setRadioGuardInterval(INT radioIndex, CHAR *string)	//Tr181
-{
-	//Apply setting instantly
-	return RETURN_ERR;
-}
-
-//Get the Modulation Coding Scheme index, eg: "-1", "1", "15"
-INT wifi_getRadioMCS(INT radioIndex, INT *output_int) //Tr181
-{
-	INT result;
-
-	if (NULL == output_int) 
-		return RETURN_ERR;
-	if (radioIndex==0)	
-		result = 1;
-	else
-		result = 3;
-
-	/*
-	   struct _COSA_DML_WIFI_RADIO_CFG is packed, so we can't rely on the elements
-	   within it being correctly aligned. Therefore memcpy into output_int,
-	   which is always safe to do.
-	*/
-	memcpy (output_int, &result, sizeof(*output_int));
-
-	return RETURN_OK;
-}
-
-//Set the Modulation Coding Scheme index
-INT wifi_setRadioMCS(INT radioIndex, INT MCS) //Tr181
-{
-	return RETURN_ERR;
-}
-
-
-
-//Get current Transmit Power, eg "75", "100"
-//The transmite power level is in units of full power for this radio.
-INT wifi_getRadioTransmitPower(INT radioIndex, ULONG *output_ulong)	//RDKB
-{
-	char cmd[128]={0};
-	char buf[256]={0};
-	INT apIndex;
-	errno_t rc = -1;
-	//save config and apply instantly
-	
-	if (NULL == output_ulong) 
-		return RETURN_ERR;
-	
-	//zqiu:TODO:save config
-	apIndex=(radioIndex==0)?0:1;
-	
-	rc = sprintf_s(cmd, sizeof(cmd),  "iwlist %s%d txpower | grep Tx-Power | cut -d'=' -f2", AP_PREFIX, apIndex);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	_syscmd(cmd, buf, sizeof(buf));
-	*output_ulong = atol(buf);
-	
-	return RETURN_OK;
-}
-
-//Set Transmit Power
-//The transmite power level is in units of full power for this radio.
-INT wifi_setRadioTransmitPower(INT radioIndex, ULONG TransmitPower)	//RDKB
-{
-	char cmd[128]={0};
-	char buf[256]={0};
-	INT apIndex;	
-	errno_t rc = -1;
-		
-	apIndex=(radioIndex==0)?0:1;
-	
-	rc = sprintf_s(cmd, sizeof(cmd),  "iwconfig %s%d txpower %lu", AP_PREFIX, apIndex, TransmitPower);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	_syscmd(cmd, buf, sizeof(buf));	
-	
-	return RETURN_OK;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].transmitPower = TransmitPower;
+    return RETURN_OK;
 }
 
 INT wifi_getRadioPercentageTransmitPower(INT radioIndex, ULONG *output_ulong)
 {
-	return wifi_getRadioTransmitPower(radioIndex, output_ulong);
+    if (!output_ulong || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_ulong = g_radio[radioIndex].transmitPower;
+    return RETURN_OK;
 }
 
-//get 80211h Supported.  80211h solves interference with satellites and radar using the same 5 GHz frequency band
-INT wifi_getRadioIEEE80211hSupported(INT radioIndex, BOOL *Supported)  //Tr181
+INT wifi_getRadioTransmitPowerSupported(INT radioIndex, CHAR *output_list)
 {
-	if (NULL == Supported) 
-		return RETURN_ERR;
-	*Supported=FALSE;	
-	return RETURN_OK;
+    if (!output_list) return RETURN_ERR;
+    snprintf(output_list, 64, "25,50,75,100");
+    return RETURN_OK;
 }
 
-//Get 80211h feature enable
-INT wifi_getRadioIEEE80211hEnabled(INT radioIndex, BOOL *enable) //Tr181
+/* ------------------------------------------------------------------ */
+/*  IEEE 802.11h                                                       */
+/* ------------------------------------------------------------------ */
+INT wifi_getRadioIEEE80211hSupported(INT radioIndex, BOOL *Supported)
 {
-	if (NULL == enable) 
-		return RETURN_ERR;
-	*enable=FALSE;	
-	return RETURN_OK;
+    if (!Supported) return RETURN_ERR;
+    *Supported = (radioIndex == 1); /* 5GHz supports it */
+    return RETURN_OK;
 }
 
-//Set 80211h feature enable
-INT wifi_setRadioIEEE80211hEnabled(INT radioIndex, BOOL enable)  //Tr181
+INT wifi_getRadioIEEE80211hEnabled(INT radioIndex, BOOL *enable)
 {
-	return RETURN_ERR;
+    if (!enable || !valid_radio(radioIndex)) return RETURN_ERR;
+    *enable = g_radio[radioIndex].ieee80211hEnabled;
+    return RETURN_OK;
 }
 
-//Indicates the Carrier Sense ranges supported by the radio. It is measured in dBm. Refer section A.2.3.2 of CableLabs Wi-Fi MGMT Specification.
-INT wifi_getRadioCarrierSenseThresholdRange(INT radioIndex, INT *output)  //P3
+INT wifi_setRadioIEEE80211hEnabled(INT radioIndex, BOOL enable)
 {
-	if (NULL == output) 
-		return RETURN_ERR;
-	*output=100;	
-	return RETURN_OK;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].ieee80211hEnabled = enable;
+    return RETURN_OK;
 }
 
-//The RSSI signal level at which CS/CCA detects a busy condition. This attribute enables APs to increase minimum sensitivity to avoid detecting busy condition from multiple/weak Wi-Fi sources in dense Wi-Fi environments. It is measured in dBm. Refer section A.2.3.2 of CableLabs Wi-Fi MGMT Specification.
-INT wifi_getRadioCarrierSenseThresholdInUse(INT radioIndex, INT *output)	//P3
+/* ------------------------------------------------------------------ */
+/*  Carrier sense                                                      */
+/* ------------------------------------------------------------------ */
+INT wifi_getRadioCarrierSenseThresholdRange(INT radioIndex, INT *output)
 {
-	if (NULL == output) 
-		return RETURN_ERR;
-	*output=-99;	
-	return RETURN_OK;
+    if (!output) return RETURN_ERR;
+    *output = -95;
+    return RETURN_OK;
 }
 
-INT wifi_setRadioCarrierSenseThresholdInUse(INT radioIndex, INT threshold)	//P3
+INT wifi_getRadioCarrierSenseThresholdInUse(INT radioIndex, INT *output)
 {
-	return RETURN_ERR;
+    if (!output || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output = g_radio[radioIndex].carrierSenseThreshold;
+    return RETURN_OK;
 }
 
+INT wifi_setRadioCarrierSenseThresholdInUse(INT radioIndex, INT threshold)
+{
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].carrierSenseThreshold = threshold;
+    return RETURN_OK;
+}
 
-//Time interval between transmitting beacons (expressed in milliseconds). This parameter is based ondot11BeaconPeriod from [802.11-2012].
+/* ------------------------------------------------------------------ */
+/*  Beacon period                                                      */
+/* ------------------------------------------------------------------ */
 INT wifi_getRadioBeaconPeriod(INT radioIndex, UINT *output)
 {
-	if (NULL == output) 
-		return RETURN_ERR;
-	*output=100;	
-	return RETURN_OK;
-}
- 
-INT wifi_setRadioBeaconPeriod(INT radioIndex, UINT BeaconPeriod)
-{
-	return RETURN_ERR;
+    if (!output || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output = g_radio[radioIndex].beaconPeriod;
+    return RETURN_OK;
 }
 
-//Comma-separated list of strings. The set of data rates, in Mbps, that have to be supported by all stations that desire to join this BSS. The stations have to be able to receive and transmit at each of the data rates listed inBasicDataTransmitRates. For example, a value of "1,2", indicates that stations support 1 Mbps and 2 Mbps. Most control packets use a data rate in BasicDataTransmitRates.	
+INT wifi_setRadioBeaconPeriod(INT radioIndex, UINT BeaconPeriod)
+{
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].beaconPeriod = BeaconPeriod;
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Data transmit rates                                                */
+/* ------------------------------------------------------------------ */
 INT wifi_getRadioBasicDataTransmitRates(INT radioIndex, CHAR *output)
 {
-	errno_t rc = -1;
-	if (NULL == output) 
-		return RETURN_ERR;
-	rc = strcpy_s(output, 64, (radioIndex==0)?"1,2":"1.5,150");
-	ERR_CHK(rc);
-	return RETURN_OK;
+    if (!output || !valid_radio(radioIndex)) return RETURN_ERR;
+    snprintf(output, 256, "%s", g_radio[radioIndex].basicDataRates);
+    return RETURN_OK;
 }
 
 INT wifi_setRadioBasicDataTransmitRates(INT radioIndex, CHAR *TransmitRates)
 {
-	return RETURN_ERR;
+    if (!valid_radio(radioIndex) || !TransmitRates) return RETURN_ERR;
+    snprintf(g_radio[radioIndex].basicDataRates,
+             sizeof(g_radio[0].basicDataRates), "%s", TransmitRates);
+    return RETURN_OK;
 }
 
-
-
-//Get detail radio traffic static info
-INT wifi_getRadioTrafficStats2(INT radioIndex, wifi_radioTrafficStats2_t *output_struct) //Tr181
+INT wifi_getRadioSupportedDataTransmitRates(INT wlanIndex, CHAR *output)
 {
-	if (NULL == output_struct) 
-		return RETURN_ERR;
-		
-	//ifconfig radio_x	
-	output_struct->radio_BytesSent=250;	//The total number of bytes transmitted out of the interface, including framing characters.
-	output_struct->radio_BytesReceived=168;	//The total number of bytes received on the interface, including framing characters.
-	output_struct->radio_PacketsSent=25;	//The total number of packets transmitted out of the interface.
-	output_struct->radio_PacketsReceived=20; //The total number of packets received on the interface.
-
-	output_struct->radio_ErrorsSent=0;	//The total number of outbound packets that could not be transmitted because of errors.
-	output_struct->radio_ErrorsReceived=0;    //The total number of inbound packets that contained errors preventing them from being delivered to a higher-layer protocol.
-	output_struct->radio_DiscardPacketsSent=0; //The total number of outbound packets which were chosen to be discarded even though no errors had been detected to prevent their being transmitted. One possible reason for discarding such a packet could be to free up buffer space.
-	output_struct->radio_DiscardPacketsReceived=0; //The total number of inbound packets which were chosen to be discarded even though no errors had been detected to prevent their being delivered. One possible reason for discarding such a packet could be to free up buffer space.
-	output_struct->radio_PLCPErrorCount=0;	//The number of packets that were received with a detected Physical Layer Convergence Protocol (PLCP) header error.	
-	output_struct->radio_FCSErrorCount=0;	//The number of packets that were received with a detected FCS error. This parameter is based on dot11FCSErrorCount from [Annex C/802.11-2012].
-	output_struct->radio_InvalidMACCount=0;	//The number of packets that were received with a detected invalid MAC header error.
-	output_struct->radio_PacketsOtherReceived=0;	//The number of packets that were received, but which were destined for a MAC address that is not associated with this interface.
-	output_struct->radio_NoiseFloor=-99; 	//The noise floor for this radio channel where a recoverable signal can be obtained. Expressed as a signed integer in the range (-110:0).  Measurement should capture all energy (in dBm) from sources other than Wi-Fi devices as well as interference from Wi-Fi devices too weak to be decoded. Measured in dBm
-	output_struct->radio_ChannelUtilization=35; //Percentage of time the channel was occupied by the radio's own activity (Activity Factor) or the activity of other radios.  Channel utilization MUST cover all user traffic, management traffic, and time the radio was unavailable for CSMA activities, including DIFS intervals, etc.  The metric is calculated and updated in this parameter at the end of the interval defined by "Radio Statistics Measuring Interval".  The calculation of this metric MUST only use the data collected from the just completed interval.  If this metric is queried before it has been updated with an initial calculation, it MUST return -1.  Units in Percentage
-	output_struct->radio_ActivityFactor=2; //Percentage of time that the radio was transmitting or receiving Wi-Fi packets to/from associated clients. Activity factor MUST include all traffic that deals with communication between the radio and clients associated to the radio as well as management overhead for the radio, including NAV timers, beacons, probe responses,time for receiving devices to send an ACK, SIFC intervals, etc.  The metric is calculated and updated in this parameter at the end of the interval defined by "Radio Statistics Measuring Interval".  The calculation of this metric MUST only use the data collected from the just completed interval.   If this metric is queried before it has been updated with an initial calculation, it MUST return -1. Units in Percentage
-	output_struct->radio_CarrierSenseThreshold_Exceeded=20; //Percentage of time that the radio was unable to transmit or receive Wi-Fi packets to/from associated clients due to energy detection (ED) on the channel or clear channel assessment (CCA). The metric is calculated and updated in this Parameter at the end of the interval defined by "Radio Statistics Measuring Interval".  The calculation of this metric MUST only use the data collected from the just completed interval.  If this metric is queried before it has been updated with an initial calculation, it MUST return -1. Units in Percentage
-	output_struct->radio_RetransmissionMetirc=0; //Percentage of packets that had to be re-transmitted. Multiple re-transmissions of the same packet count as one.  The metric is calculated and updated in this parameter at the end of the interval defined by "Radio Statistics Measuring Interval".   The calculation of this metric MUST only use the data collected from the just completed interval.  If this metric is queried before it has been updated with an initial calculation, it MUST return -1. Units  in percentage
-	
-	output_struct->radio_MaximumNoiseFloorOnChannel=-1; //Maximum Noise on the channel during the measuring interval.  The metric is updated in this parameter at the end of the interval defined by "Radio Statistics Measuring Interval".  The calculation of this metric MUST only use the data collected in the just completed interval.  If this metric is queried before it has been updated with an initial calculation, it MUST return -1.  Units in dBm
-	output_struct->radio_MinimumNoiseFloorOnChannel=-1; //Minimum Noise on the channel. The metric is updated in this Parameter at the end of the interval defined by "Radio Statistics Measuring Interval".  The calculation of this metric MUST only use the data collected in the just completed interval.  If this metric is queried before it has been updated with an initial calculation, it MUST return -1. Units in dBm
-	output_struct->radio_MedianNoiseFloorOnChannel=-1;  //Median Noise on the channel during the measuring interval.   The metric is updated in this parameter at the end of the interval defined by "Radio Statistics Measuring Interval".  The calculation of this metric MUST only use the data collected in the just completed interval.  If this metric is queried before it has been updated with an initial calculation, it MUST return -1. Units in dBm
-	output_struct->radio_StatisticsStartTime=0; 	    //The date and time at which the collection of the current set of statistics started.  This time must be updated whenever the radio statistics are reset.
-	
-	return RETURN_OK;	
+    if (!output) return RETURN_ERR;
+    snprintf(output, 256, "1,2,5.5,6,9,11,12,18,24,36,48,54");
+    return RETURN_OK;
 }
 
-
-//Set radio traffic static Measureing rules
-INT wifi_setRadioTrafficStatsMeasure(INT radioIndex, wifi_radioTrafficStatsMeasure_t *input_struct) //Tr181
+INT wifi_getRadioOperationalDataTransmitRates(INT wlanIndex, CHAR *output)
 {
-	//zqiu:  If the RadioTrafficStats process running, and the new value is different from old value, the process needs to be reset. The Statistics date, such as MaximumNoiseFloorOnChannel, MinimumNoiseFloorOnChannel and MedianNoiseFloorOnChannel need to be reset. And the "StatisticsStartTime" must be reset to the current time. Units in Seconds
-	//       Else, save the MeasuringRate and MeasuringInterval for future usage
-	
-	return RETURN_OK;
+    if (!output || !valid_radio(wlanIndex)) return RETURN_ERR;
+    snprintf(output, 256, "%s", g_radio[wlanIndex].operDataRates);
+    return RETURN_OK;
 }
 
-//To start or stop RadioTrafficStats
-INT wifi_setRadioTrafficStatsRadioStatisticsEnable(INT radioIndex, BOOL enable) 
+INT wifi_setRadioOperationalDataTransmitRates(INT wlanIndex, CHAR *output)
 {
-	//zqiu:  If the RadioTrafficStats process running
-	//          	if(enable)
-	//					return RETURN_OK.
-	//				else
-	//					Stop RadioTrafficStats process
-	//       Else 
-	//				if(enable)
-	//					Start RadioTrafficStats process with MeasuringRate and MeasuringInterval, and reset "StatisticsStartTime" to the current time, Units in Seconds
-	//				else
-	//					return RETURN_OK.
-		
-	return RETURN_OK;
+    if (!valid_radio(wlanIndex) || !output) return RETURN_ERR;
+    snprintf(g_radio[wlanIndex].operDataRates,
+             sizeof(g_radio[0].operDataRates), "%s", output);
+    return RETURN_OK;
 }
 
-
-//Clients associated with the AP over a specific interval.  The histogram MUST have a range from -110to 0 dBm and MUST be divided in bins of 3 dBM, with bins aligning on the -110 dBm end of the range.  Received signal levels equal to or greater than the smaller boundary of a bin and less than the larger boundary are included in the respective bin.  The bin associated with the client?s current received signal level MUST be incremented when a client associates with the AP.   Additionally, the respective bins associated with each connected client?s current received signal level MUST be incremented at the interval defined by "Radio Statistics Measuring Rate".  The histogram?s bins MUST NOT be incremented at any other time.  The histogram data collected during the interval MUST be published to the parameter only at the end of the interval defined by "Radio Statistics Measuring Interval".  The underlying histogram data MUST be cleared at the start of each interval defined by "Radio Statistics Measuring Interval?. If any of the parameter's representing this histogram is queried before the histogram has been updated with an initial set of data, it MUST return -1. Units dBm
-INT wifi_getRadioStatsReceivedSignalLevel(INT radioIndex, INT signalIndex, INT *SignalLevel) //Tr181
+/* ------------------------------------------------------------------ */
+/*  Traffic statistics                                                 */
+/* ------------------------------------------------------------------ */
+INT wifi_getRadioTrafficStats2(INT radioIndex, wifi_radioTrafficStats2_t *output_struct)
 {
-	//zqiu: Please ignor signalIndex.
-	if (NULL == SignalLevel) 
-		return RETURN_ERR;
-	*SignalLevel=(radioIndex==0)?-19:-19;
-	return RETURN_OK;
+    if (!output_struct) return RETURN_ERR;
+    memset(output_struct, 0, sizeof(*output_struct));
+    return RETURN_OK;
 }
 
-//Not all implementations may need this function.  If not needed for a particular implementation simply return no-error (0)
-INT wifi_applyRadioSettings(INT radioIndex) 
+INT wifi_setRadioTrafficStatsMeasure(INT radioIndex, wifi_radioTrafficStatsMeasure_t *input_struct)
 {
-	return RETURN_OK;
+    if (!input_struct || !valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].trafficMeasure = *input_struct;
+    return RETURN_OK;
 }
 
-//Get the radio index assocated with this SSID entry
-INT wifi_getSSIDRadioIndex(INT ssidIndex, INT *radioIndex) 
+INT wifi_setRadioTrafficStatsRadioStatisticsEnable(INT radioIndex, BOOL enable)
 {
-	if (NULL == radioIndex) 
-		return RETURN_ERR;
-	*radioIndex=ssidIndex%2;
-	return RETURN_OK;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].statsRadioEnable = enable;
+    return RETURN_OK;
 }
 
-//Get SSID enable configuration parameters (not the SSID enable status)
-INT wifi_getSSIDEnable(INT ssidIndex, BOOL *output_bool) //Tr181
+INT wifi_getRadioStatsReceivedSignalLevel(INT radioIndex, INT signalIndex, INT *SignalLevel)
 {
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	return wifi_getApEnable(ssidIndex, output_bool);
+    if (!SignalLevel) return RETURN_ERR;
+    *SignalLevel = -70;
+    return RETURN_OK;
 }
 
-//Set SSID enable configuration parameters
-INT wifi_setSSIDEnable(INT ssidIndex, BOOL enable) //Tr181
+INT wifi_getRadioBandUtilization(INT radioIndex, INT *output_percentage)
 {
-	return wifi_setApEnable(ssidIndex, enable);
+    if (!output_percentage || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_percentage = g_radio[radioIndex].bandUtilization;
+    return RETURN_OK;
 }
 
-//Get the SSID enable status
-INT wifi_getSSIDStatus(INT ssidIndex, CHAR *output_string) //Tr181
-{
-	char cmd[128]={0};
-	char buf[128]={0};
-	errno_t rc = -1;
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	rc = sprintf_s(cmd, sizeof(cmd), "ifconfig %s%d | grep %s%d", AP_PREFIX, ssidIndex, AP_PREFIX, ssidIndex);	
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	_syscmd(cmd, buf, sizeof(buf));
-	
-	rc = strcpy_s(output_string, 64, (strlen(buf)> 5)?"Enabled":"Disabled");
-	ERR_CHK(rc);
-
-	return RETURN_OK;
-}
-
-// Outputs a 32 byte or less string indicating the SSID name.  Sring buffer must be preallocated by the caller.
-INT wifi_getSSIDName(INT apIndex, CHAR *output)
-{
-	errno_t rc = -1;
-	if (NULL == output) 
-		return RETURN_ERR;
-	if(apIndex==0)
-	{
-		rc = strcpy_s(output, 64, "HOME-XXXX-2.4");
-		ERR_CHK(rc);
-	}
-	else if(apIndex==1)
-	{
-		rc = strcpy_s(output, 64, "HOME-XXXX-5");
-		ERR_CHK(rc);
-	}
-	else if(apIndex==2)
-	{
-		rc = strcpy_s(output, 64, "XHS-XXXXXX");
-		ERR_CHK(rc);
-	}
-	else if(apIndex==4)
-	{
-		rc = strcpy_s(output, 64, "Xfinitywifi-2.4");
-		ERR_CHK(rc);
-	}
-	else if(apIndex==5)
-	{
-		rc = strcpy_s(output, 64, "Xfinitywifi-5");
-		ERR_CHK(rc);
-	}
-	else
-	{
-		rc = strcpy_s(output, 64, "OOS");
-		ERR_CHK(rc);
-	}
-	return RETURN_OK;
-
-}
-        
-// Set a max 32 byte string and sets an internal variable to the SSID name          
-INT wifi_setSSIDName(INT apIndex, CHAR *ssid_string)
-{
-	//Set to wifi config. wait for wifi reset or wifi_pushSSID to apply
-	return RETURN_ERR;
-}
-
-
-//Get the BSSID 
-INT wifi_getBaseBSSID(INT ssidIndex, CHAR *output_string)	//RDKB
-{
-	char cmd[128]={0};
-	errno_t rc = -1;
-		
-	if (NULL == output_string) 
-		return RETURN_ERR;
-		
-	rc = sprintf_s(cmd, sizeof(cmd), "ifconfig -a %s%d | grep HWaddr | tr -s " " | cut -d' ' -f5", AP_PREFIX, ssidIndex);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd, output_string, 64);
-    
-	return RETURN_OK;
-}
-
-//Get the MAC address associated with this Wifi SSID
-INT wifi_getSSIDMACAddress(INT ssidIndex, CHAR *output_string) //Tr181
-{
-	char cmd[128]={0};
-	errno_t rc = -1;
-		
-	if (NULL == output_string) 
-		return RETURN_ERR;
-		
-	rc = sprintf_s(cmd, sizeof(cmd), "ifconfig -a %s%d | grep HWaddr | tr -s " " | cut -d' ' -f5", AP_PREFIX, ssidIndex);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd, output_string, 64);
-    
-	return RETURN_OK;
-}
-
-//Get the basic SSID traffic static info
-INT wifi_getSSIDTrafficStats2(INT ssidIndex, wifi_ssidTrafficStats2_t *output_struct) //Tr181
-{
-	char cmd[128]={0};
-	char buf[1024]={0};
-	errno_t rc = -1;
-	
-	rc = sprintf_s(cmd, sizeof(cmd), "ifconfig %s%d ", AP_PREFIX, ssidIndex);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd, buf, sizeof(buf));
-	
-	output_struct->ssid_BytesSent		=2048;	//The total number of bytes transmitted out of the interface, including framing characters.
-	output_struct->ssid_BytesReceived	=4096;	//The total number of bytes received on the interface, including framing characters.
-	output_struct->ssid_PacketsSent		=128;	//The total number of packets transmitted out of the interface.
-	output_struct->ssid_PacketsReceived	=128; //The total number of packets received on the interface.
-
-	output_struct->ssid_RetransCount	=0;	//The total number of transmitted packets which were retransmissions. Two retransmissions of the same packet results in this counter incrementing by two.
-	output_struct->ssid_FailedRetransCount=0; //The number of packets that were not transmitted successfully due to the number of retransmission attempts exceeding an 802.11 retry limit. This parameter is based on dot11FailedCount from [802.11-2012].	
-	output_struct->ssid_RetryCount		=0;  //The number of packets that were successfully transmitted after one or more retransmissions. This parameter is based on dot11RetryCount from [802.11-2012].	
-	output_struct->ssid_MultipleRetryCount=0; //The number of packets that were successfully transmitted after more than one retransmission. This parameter is based on dot11MultipleRetryCount from [802.11-2012].	
-	output_struct->ssid_ACKFailureCount	=0;  //The number of expected ACKs that were never received. This parameter is based on dot11ACKFailureCount from [802.11-2012].	
-	output_struct->ssid_AggregatedPacketCount=0; //The number of aggregated packets that were transmitted. This applies only to 802.11n and 802.11ac.	
-
-	output_struct->ssid_ErrorsSent		=0;	//The total number of outbound packets that could not be transmitted because of errors.
-	output_struct->ssid_ErrorsReceived	=0;    //The total number of inbound packets that contained errors preventing them from being delivered to a higher-layer protocol.
-	output_struct->ssid_UnicastPacketsSent=2;	//The total number of inbound packets that contained errors preventing them from being delivered to a higher-layer protocol.
-	output_struct->ssid_UnicastPacketsReceived=2;  //The total number of received packets, delivered by this layer to a higher layer, which were not addressed to a multicast or broadcast address at this layer.
-	output_struct->ssid_DiscardedPacketsSent=1; //The total number of outbound packets which were chosen to be discarded even though no errors had been detected to prevent their being transmitted. One possible reason for discarding such a packet could be to free up buffer space.
-	output_struct->ssid_DiscardedPacketsReceived=1; //The total number of inbound packets which were chosen to be discarded even though no errors had been detected to prevent their being delivered. One possible reason for discarding such a packet could be to free up buffer space.
-	output_struct->ssid_MulticastPacketsSent=10; //The total number of packets that higher-level protocols requested for transmission and which were addressed to a multicast address at this layer, including those that were discarded or not sent.
-	output_struct->ssid_MulticastPacketsReceived=0; //The total number of received packets, delivered by this layer to a higher layer, which were addressed to a multicast address at this layer.  
-	output_struct->ssid_BroadcastPacketsSent=0;  //The total number of packets that higher-level protocols requested for transmission and which were addressed to a broadcast address at this layer, including those that were discarded or not sent.
-	output_struct->ssid_BroadcastPacketsRecevied=1; //The total number of packets that higher-level protocols requested for transmission and which were addressed to a broadcast address at this layer, including those that were discarded or not sent.
-	output_struct->ssid_UnknownPacketsReceived=0;  //The total number of packets received via the interface which were discarded because of an unknown or unsupported protocol.
-	return RETURN_OK;
-}
-
-//Apply SSID and AP (in the case of Acess Point devices) to the hardware
-//Not all implementations may need this function.  If not needed for a particular implementation simply return no-error (0)
-INT wifi_applySSIDSettings(INT ssidIndex)
-{
-	return RETURN_OK;
-}
-
-
-
-//Start the wifi scan and get the result into output buffer for RDKB to parser. The result will be used to manage endpoint list
-//HAL funciton should allocate an data structure array, and return to caller with "neighbor_ap_array"
-INT wifi_getNeighboringWiFiDiagnosticResult2(INT radioIndex, wifi_neighbor_ap2_t **neighbor_ap_array, UINT *output_array_size) //Tr181	
-{
-	INT status = RETURN_ERR;
-	UINT index;
-	wifi_neighbor_ap2_t *pt=NULL;
-	char cmd[128]={0};
-	char buf[8192]={0};
-	errno_t rc = -1;
-	
-	rc = sprintf_s(cmd, sizeof(cmd), "iwlist %s%d scan",AP_PREFIX,(radioIndex==0)?0:1);	//suppose ap0 mapping to radio0
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd, buf, sizeof(buf));
-	
-	
-	*output_array_size=2;
-	//zqiu: HAL alloc the array and return to caller. Caller response to free it.
-	*neighbor_ap_array=(wifi_neighbor_ap2_t *)calloc(sizeof(wifi_neighbor_ap2_t), *output_array_size);
-	for (index = 0, pt=*neighbor_ap_array; index < *output_array_size; index++, pt++) {
-		pt->ap_SSID[0] = '\0';
-		pt->ap_BSSID[0] = '\0';
-		pt->ap_Mode[0] = '\0';
-		pt->ap_Channel=1;
-		pt->ap_SignalStrength=0;
-		pt->ap_SecurityModeEnabled[0] = '\0';
-		pt->ap_EncryptionMode[0] = '\0';
-		pt->ap_OperatingFrequencyBand[0] = '\0';
-		pt->ap_SupportedStandards[0] = '\0';
-		pt->ap_OperatingStandards[0] = '\0';
-		pt->ap_OperatingChannelBandwidth[0] = '\0';
-		pt->ap_BeaconPeriod=1;
-		pt->ap_Noise=0;
-		pt->ap_BasicDataTransferRates[0] = '\0';
-		pt->ap_SupportedDataTransferRates[0] = '\0';
-		pt->ap_DTIMPeriod=1;
-		pt->ap_ChannelUtilization=0;
-	}
-
-	status = RETURN_OK;
-	return status;
-}
-
-//>> Deprecated: used for old RDKB code. 
 INT wifi_getRadioWifiTrafficStats(INT radioIndex, wifi_radioTrafficStats_t *output_struct)
 {
-  INT status = RETURN_ERR;
-  output_struct->wifi_PLCPErrorCount = 0;
-  output_struct->wifi_FCSErrorCount = 0;
-  output_struct->wifi_InvalidMACCount = 0;
-  output_struct->wifi_PacketsOtherReceived = 0;
-  output_struct->wifi_Noise = 0;
-  status = RETURN_OK;
-  return status;
+    if (!output_struct) return RETURN_ERR;
+    memset(output_struct, 0, sizeof(*output_struct));
+    return RETURN_OK;
+}
+
+INT wifi_getSSIDTrafficStats2(INT ssidIndex, wifi_ssidTrafficStats2_t *output_struct)
+{
+    if (!output_struct) return RETURN_ERR;
+    memset(output_struct, 0, sizeof(*output_struct));
+    return RETURN_OK;
 }
 
 INT wifi_getBasicTrafficStats(INT apIndex, wifi_basicTrafficStats_t *output_struct)
 {
-    char cmd[128];  
-	char buf[1280];
-	char *pos=NULL;
-	errno_t rc = -1;
-	
-	if (NULL == output_struct) {
-		return RETURN_ERR;
-	} 
-	
-
-    rc = memset_s(output_struct, sizeof(wifi_basicTrafficStats_t), 0, sizeof(wifi_basicTrafficStats_t));
-    ERR_CHK(rc);
-
-    rc = sprintf_s(cmd, sizeof(cmd), "ifconfig %s%d", AP_PREFIX, apIndex);
-    if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd,buf, sizeof(buf));
-
-    pos = buf;
-    if((pos=strstr(pos,"RX packets:"))==NULL)
-        return RETURN_ERR;
-    output_struct->wifi_PacketsReceived = atoi(pos+strlen("RX packets:"));
-    
-    if((pos=strstr(pos,"TX packets:"))==NULL)
-        return RETURN_ERR;
-    output_struct->wifi_PacketsSent = atoi(pos+strlen("TX packets:"));
-
-    if((pos=strstr(pos,"RX bytes:"))==NULL)
-		return RETURN_ERR;    
-    output_struct->wifi_BytesReceived = atoi(pos+strlen("RX bytes:"));
-
-    if((pos=strstr(pos,"TX bytes:"))==NULL)
-		return RETURN_ERR; 
-    output_struct->wifi_BytesSent = atoi(pos+strlen("TX bytes:"));
-        
-    rc = sprintf_s(cmd, sizeof(cmd), "wlanconfig %s%d list sta | grep -v HTCAP | wc -l", AP_PREFIX, apIndex);
-    if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	_syscmd(cmd, buf, sizeof(buf));
-	sscanf(buf,"%lu", &output_struct->wifi_Associations);
-	
-	return RETURN_OK;
+    if (!output_struct) return RETURN_ERR;
+    memset(output_struct, 0, sizeof(*output_struct));
+    return RETURN_OK;
 }
 
 INT wifi_getWifiTrafficStats(INT apIndex, wifi_trafficStats_t *output_struct)
 {
-	errno_t rc = -1;
-	if (NULL == output_struct) {
-		return RETURN_ERR;
-	} else {
-		rc = memset_s(output_struct, sizeof(wifi_trafficStats_t), 0, sizeof(wifi_trafficStats_t));
-		ERR_CHK(rc);
-		return RETURN_OK;
-	}
+    if (!output_struct) return RETURN_ERR;
+    memset(output_struct, 0, sizeof(*output_struct));
+    return RETURN_OK;
 }
 
 INT wifi_getSSIDTrafficStats(INT apIndex, wifi_ssidTrafficStats_t *output_struct)
 {
-	INT status = RETURN_ERR;
-	//Below values should get updated from hal 
-	output_struct->wifi_RetransCount=0;
-	output_struct->wifi_FailedRetransCount=0;
-	output_struct->wifi_RetryCount=0;
-	output_struct->wifi_MultipleRetryCount=0;
-	output_struct->wifi_ACKFailureCount=0;
-	output_struct->wifi_AggregatedPacketCount=0;
-
-	status = RETURN_OK;
-	return status;
+    if (!output_struct) return RETURN_ERR;
+    memset(output_struct, 0, sizeof(*output_struct));
+    return RETURN_OK;
 }
 
-INT wifi_getNeighboringWiFiDiagnosticResult(wifi_neighbor_ap_t **neighbor_ap_array, UINT *output_array_size)
+/* ------------------------------------------------------------------ */
+/*  DCS / DFS                                                          */
+/* ------------------------------------------------------------------ */
+INT wifi_getRadioDCSSupported(INT radioIndex, BOOL *output_bool)
 {
-	INT status = RETURN_ERR;
-	UINT index;
-	wifi_neighbor_ap_t *pt=NULL;
-	
-	*output_array_size=2;
-	//zqiu: HAL alloc the array and return to caller. Caller response to free it.
-	*neighbor_ap_array=(wifi_neighbor_ap_t *)calloc(sizeof(wifi_neighbor_ap_t), *output_array_size);
-	for (index = 0, pt=*neighbor_ap_array; index < *output_array_size; index++, pt++) {
-		pt->ap_Radio[0] = '\0';
-		pt->ap_SSID[0] = '\0';
-		pt->ap_BSSID[0] = '\0';
-		pt->ap_Mode[0] = '\0';
-		pt->ap_Channel=1;
-		pt->ap_SignalStrength=0;
-		pt->ap_SecurityModeEnabled[0] = '\0';
-		pt->ap_EncryptionMode[0] = '\0';
-		pt->ap_OperatingFrequencyBand[0] = '\0';
-		pt->ap_SupportedStandards[0] = '\0';
-		pt->ap_OperatingStandards[0] = '\0';
-		pt->ap_OperatingChannelBandwidth[0] = '\0';
-		pt->ap_BeaconPeriod=1;
-		pt->ap_Noise=0;
-		pt->ap_BasicDataTransferRates[0] = '\0';
-		pt->ap_SupportedDataTransferRates[0] = '\0';
-		pt->ap_DTIMPeriod=1;
-		pt->ap_ChannelUtilization = 1;
-	}
-
-	status = RETURN_OK;
-	return status;
+    if (!output_bool) return RETURN_ERR;
+    *output_bool = FALSE;
+    return RETURN_OK;
 }
 
-//----------------- AP HAL -------------------------------
-
-//>> Deprecated: used for old RDKB code.
-INT wifi_getAllAssociatedDeviceDetail(INT apIndex, ULONG *output_ulong, wifi_device_t **output_struct)
+INT wifi_getRadioDCSEnable(INT radioIndex, BOOL *output_bool)
 {
-	if (NULL == output_ulong || NULL == output_struct) {
-		return RETURN_ERR;
-	} else {
-		*output_ulong = 0;
-		*output_struct = NULL;
-		return RETURN_OK;
-	}
+    if (!output_bool || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_bool = g_radio[radioIndex].dcsEnable;
+    return RETURN_OK;
 }
 
-INT wifi_getAssociatedDeviceDetail(INT apIndex, INT devIndex, wifi_device_t *output_struct)
+INT wifi_setRadioDCSEnable(INT radioIndex, BOOL enable)
 {
-	errno_t rc = -1;
-	if (NULL == output_struct) {
-		return RETURN_ERR;
-	}
-	rc = memset_s(output_struct, sizeof(wifi_device_t), 0, sizeof(wifi_device_t));
-	ERR_CHK(rc);
-	return RETURN_OK;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].dcsEnable = enable;
+    return RETURN_OK;
 }
 
-INT wifi_kickAssociatedDevice(INT apIndex, wifi_device_t *device)
+INT wifi_getRadioDfsSupport(INT radioIndex, BOOL *output_bool)
 {
-	if (NULL == device) {
-		return RETURN_ERR;
-	} else {
-		return RETURN_OK;
-	}
+    if (!output_bool) return RETURN_ERR;
+    *output_bool = (radioIndex == 1);
+    return RETURN_OK;
 }
-//<<
 
-
-//--------------wifi_ap_hal-----------------------------
-//enables CTS protection for the radio used by this AP
-INT wifi_setRadioCtsProtectionEnable(INT apIndex, BOOL enable)
+INT wifi_getRadioDfsEnable(INT radioIndex, BOOL *output_bool)
 {
-	//save config and Apply instantly
-	return RETURN_ERR;
+    if (!output_bool || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_bool = g_radio[radioIndex].dfsEnable;
+    return RETURN_OK;
 }
 
-// enables OBSS Coexistence - fall back to 20MHz if necessary for the radio used by this ap
-INT wifi_setRadioObssCoexistenceEnable(INT apIndex, BOOL enable)
+INT wifi_setRadioDfsEnable(INT radioIndex, BOOL enable)
 {
-	//save config and Apply instantly
-	return RETURN_ERR;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].dfsEnable = enable;
+    return RETURN_OK;
 }
 
-//P3 // sets the fragmentation threshold in bytes for the radio used by this ap
-INT wifi_setRadioFragmentationThreshold(INT apIndex, UINT threshold)
+INT wifi_getRadioDCSChannelPool(INT radioIndex, CHAR *output_pool)
 {
-	char cmd[64];
-	char buf[512];
-	errno_t rc = -1;
-	//save config and apply instantly
-	
-    //zqiu:TODO: save config
-    if (threshold > 0)  {
-        rc = sprintf_s(cmd, sizeof(cmd),  "iwconfig %s%d frag %d", AP_PREFIX, apIndex, threshold);
-        if(rc < EOK)
-        {
-            ERR_CHK(rc);
-        }
-    } else {
-        rc = sprintf_s(cmd, sizeof(cmd),  "iwconfig %s%d frag off", AP_PREFIX, apIndex );
-        if(rc < EOK)
-        {
-            ERR_CHK(rc);
-        }
-    }
-    _syscmd(cmd,buf, sizeof(buf));
-	
-	return RETURN_OK;
+    if (!output_pool || !valid_radio(radioIndex)) return RETURN_ERR;
+    snprintf(output_pool, 256, "%s", g_radio[radioIndex].dcsChannelPool);
+    return RETURN_OK;
 }
 
-// enable STBC mode in the hardwarwe, 0 == not enabled, 1 == enabled 
+INT wifi_setRadioDCSChannelPool(INT radioIndex, CHAR *pool)
+{
+    if (!valid_radio(radioIndex) || !pool) return RETURN_ERR;
+    snprintf(g_radio[radioIndex].dcsChannelPool,
+             sizeof(g_radio[0].dcsChannelPool), "%s", pool);
+    return RETURN_OK;
+}
+
+INT wifi_getRadioDCSScanTime(INT radioIndex, INT *output_interval_seconds,
+                             INT *output_dwell_milliseconds)
+{
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    if (output_interval_seconds) *output_interval_seconds = g_radio[radioIndex].dcsScanInterval;
+    if (output_dwell_milliseconds) *output_dwell_milliseconds = g_radio[radioIndex].dcsScanDwell;
+    return RETURN_OK;
+}
+
+INT wifi_setRadioDCSScanTime(INT radioIndex, INT interval_seconds, INT dwell_milliseconds)
+{
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].dcsScanInterval = interval_seconds;
+    g_radio[radioIndex].dcsScanDwell    = dwell_milliseconds;
+    return RETURN_OK;
+}
+
+INT wifi_getRadioExcludeDfs(INT radioIndex, BOOL *output_bool)
+{
+    if (!output_bool || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_bool = g_radio[radioIndex].excludeDfs;
+    return RETURN_OK;
+}
+
+INT wifi_setRadioExcludeDfs(INT radioIndex, BOOL enable)
+{
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].excludeDfs = enable;
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Chain mask / STBC / AMSDU / misc radio                            */
+/* ------------------------------------------------------------------ */
+INT wifi_setRadioCtsProtectionEnable(INT apIndex, BOOL enable)    { return RETURN_OK; }
+INT wifi_setRadioObssCoexistenceEnable(INT apIndex, BOOL enable)  { return RETURN_OK; }
+INT wifi_setRadioFragmentationThreshold(INT apIndex, UINT threshold) { return RETURN_OK; }
+
 INT wifi_setRadioSTBCEnable(INT radioIndex, BOOL STBC_Enable)
 {
-	//Save config and Apply instantly
-	return RETURN_ERR;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].stbcEnable = STBC_Enable;
+    return RETURN_OK;
 }
 
-// outputs A-MSDU enable status, 0 == not enabled, 1 == enabled 
 INT wifi_getRadioAMSDUEnable(INT radioIndex, BOOL *output_bool)
 {
-	return RETURN_ERR;
+    if (!output_bool || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_bool = g_radio[radioIndex].amsdueEnable;
+    return RETURN_OK;
 }
 
-// enables A-MSDU in the hardware, 0 == not enabled, 1 == enabled           
 INT wifi_setRadioAMSDUEnable(INT radioIndex, BOOL amsduEnable)
 {
-	//Apply instantly
-	return RETURN_ERR;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].amsdueEnable = amsduEnable;
+    return RETURN_OK;
 }
 
-//P2  // outputs the number of Tx streams
 INT wifi_getRadioTxChainMask(INT radioIndex, INT *output_int)
 {
-	return RETURN_ERR;
+    if (!output_int || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_int = g_radio[radioIndex].txChainMask;
+    return RETURN_OK;
 }
 
-//P2  // sets the number of Tx streams to an enviornment variable
-INT wifi_setRadioTxChainMask(INT radioIndex, INT numStreams)  
+INT wifi_setRadioTxChainMask(INT radioIndex, INT numStreams)
 {
-	//save to wifi config, wait for wifi reset or wifi_pushTxChainMask to apply
-	return RETURN_ERR;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].txChainMask = numStreams;
+    return RETURN_OK;
 }
 
-//P2  // outputs the number of Rx streams
 INT wifi_getRadioRxChainMask(INT radioIndex, INT *output_int)
 {
-	if (NULL == output_int) 
-		return RETURN_ERR;
-	*output_int=1;		
-	return RETURN_OK;	
+    if (!output_int || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_int = g_radio[radioIndex].rxChainMask;
+    return RETURN_OK;
 }
 
-//P2  // sets the number of Rx streams to an enviornment variable
 INT wifi_setRadioRxChainMask(INT radioIndex, INT numStreams)
 {
-	//save to wifi config, wait for wifi reset or wifi_pushRxChainMask to apply
-	return RETURN_ERR;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].rxChainMask = numStreams;
+    return RETURN_OK;
 }
 
-//Get radio RDG enable setting
-INT wifi_getRadioReverseDirectionGrantSupported(INT radioIndex, BOOL *output_bool)    
+INT wifi_getRadioReverseDirectionGrantSupported(INT radioIndex, BOOL *output_bool)
 {
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	*output_bool=TRUE;		
-	return RETURN_OK;	
+    if (!output_bool) return RETURN_ERR;
+    *output_bool = TRUE;
+    return RETURN_OK;
 }
 
-//Get radio RDG enable setting
-INT wifi_getRadioReverseDirectionGrantEnable(INT radioIndex, BOOL *output_bool)    
+INT wifi_getRadioReverseDirectionGrantEnable(INT radioIndex, BOOL *output_bool)
 {
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	*output_bool=TRUE;		
-	return RETURN_OK;	
+    if (!output_bool || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_bool = g_radio[radioIndex].rdgEnable;
+    return RETURN_OK;
 }
 
-//Set radio RDG enable setting
 INT wifi_setRadioReverseDirectionGrantEnable(INT radioIndex, BOOL enable)
 {
-	return RETURN_ERR;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].rdgEnable = enable;
+    return RETURN_OK;
 }
 
-//Get radio ADDBA enable setting
-INT wifi_getRadioDeclineBARequestEnable(INT radioIndex, BOOL *output_bool)	
+INT wifi_getRadioDeclineBARequestEnable(INT radioIndex, BOOL *output_bool)
 {
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	*output_bool=TRUE;		
-	return RETURN_OK;	
+    if (!output_bool || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_bool = g_radio[radioIndex].declineBARequest;
+    return RETURN_OK;
 }
 
-//Set radio ADDBA enable setting
 INT wifi_setRadioDeclineBARequestEnable(INT radioIndex, BOOL enable)
 {
-	return RETURN_ERR;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].declineBARequest = enable;
+    return RETURN_OK;
 }
 
-//Get radio auto block ack enable setting
-INT wifi_getRadioAutoBlockAckEnable(INT radioIndex, BOOL *output_bool)	
+INT wifi_getRadioAutoBlockAckEnable(INT radioIndex, BOOL *output_bool)
 {
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	*output_bool=TRUE;		
-	return RETURN_OK;	
+    if (!output_bool || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_bool = g_radio[radioIndex].autoBlockAck;
+    return RETURN_OK;
 }
 
-//Set radio auto block ack enable setting
 INT wifi_setRadioAutoBlockAckEnable(INT radioIndex, BOOL enable)
 {
-	return RETURN_ERR;
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].autoBlockAck = enable;
+    return RETURN_OK;
 }
 
-//Get radio 11n pure mode enable support
 INT wifi_getRadio11nGreenfieldSupported(INT radioIndex, BOOL *output_bool)
 {
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	*output_bool=TRUE;		
-	return RETURN_OK;	
+    if (!output_bool) return RETURN_ERR;
+    *output_bool = TRUE;
+    return RETURN_OK;
 }
 
-//Get radio 11n pure mode enable setting
 INT wifi_getRadio11nGreenfieldEnable(INT radioIndex, BOOL *output_bool)
 {
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	*output_bool=TRUE;		
-	return RETURN_OK;	
+    if (!output_bool || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_bool = g_radio[radioIndex].greenfieldEnable;
+    return RETURN_OK;
 }
 
-//Set radio 11n pure mode enable setting
 INT wifi_setRadio11nGreenfieldEnable(INT radioIndex, BOOL enable)
 {
-	return RETURN_ERR;
-}
-
-//Get radio IGMP snooping enable setting
-INT wifi_getRadioIGMPSnoopingEnable(INT radioIndex, BOOL *output_bool)		
-{
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	*output_bool=TRUE;		
-	return RETURN_OK;	
-}
-
-//Set radio IGMP snooping enable setting
-INT wifi_setRadioIGMPSnoopingEnable(INT radioIndex, BOOL enable)	
-{
-	return RETURN_ERR;
-}
-
-//Get the Reset count of radio
-INT wifi_getRadioResetCount(INT radioIndex, ULONG *output_int) 
-{
-
-	if (NULL == output_int) 
-		return RETURN_ERR;
-	if (radioIndex==0)	
-		*output_int=1;
-	else
-		*output_int=3;
-	return RETURN_OK;
-}
-
-
-//---------------------------------------------------------------------------------------------------
-//
-// Additional Wifi AP level APIs used for Access Point devices
-//
-//---------------------------------------------------------------------------------------------------
-
-// creates a new ap and pushes these parameters to the hardware
-INT wifi_createAp(INT apIndex, INT radioIndex, CHAR *essid, BOOL hideSsid)
-{
-	char buf[1024];
-    char cmd[128];
-    errno_t rc = -1;
-    
-	if (NULL == essid) {
-		return RETURN_ERR;
-	} 
-		
-    rc = sprintf_s(cmd,sizeof(cmd), "wlanconfig %s%d create wlandev %s%d wlanmode ap", AP_PREFIX, apIndex, RADIO_PREFIX, radioIndex);
-    if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd, buf, sizeof(buf));
-
-    rc = sprintf_s(cmd,sizeof(cmd), "iwconfig %s%d essid %s mode master", AP_PREFIX, apIndex, essid);
-    if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd, buf, sizeof(buf));
-
-	wifi_pushSsidAdvertisementEnable(apIndex, !hideSsid);    
-    
-    rc = sprintf_s(cmd,sizeof(cmd), "ifconfig %s%d txqueuelen 1000", AP_PREFIX, apIndex);
-    if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd, buf, sizeof(buf));
-		
-	return RETURN_OK;
-	
-}
-
-// deletes this ap entry on the hardware, clears all internal variables associaated with this ap
-INT wifi_deleteAp(INT apIndex)
-{	
-	char buf[1024];
-    char cmd[128];
-    errno_t rc = -1;
-    
-    rc = sprintf_s(cmd,sizeof(cmd),  "wlanconfig %s%d destroy", AP_PREFIX, apIndex);
-    if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd, buf, sizeof(buf));
-
-	wifi_removeApSecVaribles(apIndex);
-
-	return RETURN_OK;
-}
-
-// Outputs a 16 byte or less name assocated with the AP.  String buffer must be pre-allocated by the caller
-INT wifi_getApName(INT apIndex, CHAR *output_string)
-{
-	errno_t rc = -1;
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	rc = sprintf_s(output_string, 16, "%s%d", AP_PREFIX, apIndex);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	return RETURN_OK;
-}     
-       
-// Outputs the index number in that corresponds to the SSID string
-INT wifi_getIndexFromName(CHAR *inputSsidString, INT *ouput_int)
-{
-    CHAR *pos=NULL;
-
-    *ouput_int = -1;
-	pos=strstr(inputSsidString, AP_PREFIX);
-	if(pos) {
-		sscanf(pos+sizeof(AP_PREFIX)-1,"%d", ouput_int);
-		return RETURN_OK;
-	} 
-	return RETURN_ERR;
-}
-
-// Outputs a 32 byte or less string indicating the beacon type as "None", "Basic", "WPA", "11i", "WPAand11i"
-INT wifi_getApBeaconType(INT apIndex, CHAR *output_string)
-{
-	errno_t rc = -1;
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	rc = strcpy_s(output_string, 32, "WPA");
-	ERR_CHK(rc);
-	return RETURN_OK;
-
-}
-
-// Sets the beacon type enviornment variable. Allowed input strings are "None", "Basic", "WPA, "11i", "WPAand11i"
-INT wifi_setApBeaconType(INT apIndex, CHAR *beaconTypeString)
-{
-	//save the beaconTypeString to wifi config and hostapd config file. Wait for wifi reset or hostapd restart to apply
-	return RETURN_ERR;
-}
-
-// sets the beacon interval on the hardware for this AP
-INT wifi_setApBeaconInterval(INT apIndex, INT beaconInterval) 
-{
-	//save config and apply instantly
-	return RETURN_ERR;
-}
-
-INT wifi_setDTIMInterval(INT apIndex, INT dtimInterval)
-{
-	//save config and apply instantly
-	return RETURN_ERR;
-}
-
-// Get the packet size threshold supported.
-INT wifi_getApRtsThresholdSupported(INT apIndex, BOOL *output_bool)
-{
-	//save config and apply instantly
-	if (NULL == output_bool) 
-		return RETURN_ERR;
-	*output_bool=FALSE;
-	return RETURN_OK;
-}
-
-// sets the packet size threshold in bytes to apply RTS/CTS backoff rules. 
-INT wifi_setApRtsThreshold(INT apIndex, UINT threshold)
-{
-	char cmd[128];
-	char buf[512];
-	errno_t rc = -1;
-    
-    if (threshold > 0) {
-        rc = sprintf_s(cmd, sizeof(cmd), "iwconfig %s%d rts %d", AP_PREFIX, apIndex, threshold);
-        if(rc < EOK)
-        {
-            ERR_CHK(rc);
-        }
-    } else {
-        rc = sprintf_s(cmd, sizeof(cmd), "iwconfig %s%d rts off", AP_PREFIX, apIndex);
-        if(rc < EOK)
-        {
-            ERR_CHK(rc);
-        }
-    }
-    _syscmd(cmd,buf, sizeof(buf));
-	
-	return RETURN_OK;
-}
-
-// ouputs up to a 32 byte string as either "TKIPEncryption", "AESEncryption", or "TKIPandAESEncryption"
-INT wifi_getApWpaEncryptionMode(INT apIndex, CHAR *output_string)
-{
-	errno_t rc = -1;
-	if (NULL == output_string) 
-		return RETURN_ERR;
-	rc = strcpy_s(output_string, 32, "TKIPandAESEncryption");
-	ERR_CHK(rc);
-	return RETURN_OK;
-
-}
-
-// sets the encyption mode enviornment variable.  Valid string format is "TKIPEncryption", "AESEncryption", or "TKIPandAESEncryption"
-INT wifi_setApWpaEncryptionMode(INT apIndex, CHAR *encMode)
-{
-	//Save the encMode to wifi config and hostpad config. wait for wifi restart or hotapd restart to apply
-	return RETURN_ERR;
-}
-
-// deletes internal security varable settings for this ap
-INT wifi_removeApSecVaribles(INT apIndex)
-{
-	//TODO: remove the entry in hostapd config file
-    //snprintf(cmd,sizeof(cmd), "sed -i 's/\\/nvram\\/etc\\/wpa2\\/WSC_%s%d.conf//g' /tmp/conf_filename", AP_PREFIX, apIndex);
-    //_syscmd(cmd, buf, sizeof(buf));
-	
-    //snprintf(cmd,sizeof(cmd), "sed -i 's/\\/tmp\\//sec%s%d//g' /tmp/conf_filename", AP_PREFIX, apIndex);
-    //_syscmd(cmd, buf, sizeof(buf));
-	return RETURN_ERR;
-}
-
-// changes the hardware settings to disable encryption on this ap 
-INT wifi_disableApEncryption(INT apIndex) 
-{
-	//Apply instantly
-	return RETURN_ERR;
-}
-
-// set the authorization mode on this ap
-// mode mapping as: 1: open, 2: shared, 4:auto
-INT wifi_setApAuthMode(INT apIndex, INT mode)
-{
-	//Apply instantly
-	return RETURN_ERR;
-}
-
-// sets an enviornment variable for the authMode. Valid strings are "None", "EAPAuthentication" or "SharedAuthentication"                     
-INT wifi_setApBasicAuthenticationMode(INT apIndex, CHAR *authMode)
-{
-	//save to wifi config, and wait for wifi restart to apply
-	return RETURN_ERR;
-}
-
-// Outputs the number of stations associated per AP
-INT wifi_getApNumDevicesAssociated(INT apIndex, ULONG *output_ulong)
-{
-	char cmd[128]={0};
-	char buf[128]={0};
-	errno_t rc = -1;
-		
-	rc = sprintf_s(cmd, sizeof(cmd), "wlanconfig %s%d list sta | grep -v HTCAP | wc -l", AP_PREFIX, apIndex);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	_syscmd(cmd, buf, sizeof(buf));
-	sscanf(buf,"%lu", output_ulong);
-	return RETURN_OK;
-}
-
-// manually removes any active wi-fi association with the device specified on this ap
-INT wifi_kickApAssociatedDevice(INT apIndex, CHAR *client_mac) 	
-{
-	return RETURN_ERR;
-}
-
-// outputs the radio index for the specified ap. similar as wifi_getSsidRadioIndex
-INT wifi_getApRadioIndex(INT apIndex, INT *output_int) 
-{
-	*output_int=apIndex%2;
-	return RETURN_OK;
-}
-
-// sets the radio index for the specific ap            
-INT wifi_setApRadioIndex(INT apIndex, INT radioIndex)                
-{
-	//set to config only and wait for wifi reset to apply settings
-	return RETURN_ERR;
-}
-
-// Get the ACL MAC list per AP
-INT wifi_getApAclDevices(INT apIndex, CHAR *macArray, UINT buf_size) 
-{		
-	errno_t rc = -1;
-	rc = strcpy_s(macArray, buf_size, "11:22:33:44:55:66\n11:22:33:44:55:67\n");
-	ERR_CHK(rc);
-	return RETURN_OK;
-}
-	
-// Get the list of stations assocated per AP
-INT wifi_getApDevicesAssociated(INT apIndex, CHAR *macArray, UINT buf_size) 
-{
-	char cmd[128];
-	errno_t rc = -1;
-		
-	rc = sprintf_s(cmd, sizeof(cmd), "wlanconfig %s%d list sta | grep -v HTCAP | cut -d' ' -f1", AP_PREFIX, apIndex);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	_syscmd(cmd, macArray, buf_size);
-		
-	return RETURN_OK;
-}
-
-// adds the mac address to the filter list
-//DeviceMacAddress is in XX:XX:XX:XX:XX:XX format
-INT wifi_addApAclDevice(INT apIndex, CHAR *DeviceMacAddress) 
-{
-	//Apply instantly		
-	return RETURN_ERR;
-}
-
-// deletes the mac address from the filter list
-//DeviceMacAddress is in XX:XX:XX:XX:XX:XX format
-INT wifi_delApAclDevice(INT apIndex, CHAR *DeviceMacAddress)        
-{
-	//Apply instantly
-	return RETURN_ERR;
-}
-
-// outputs the number of devices in the filter list
-INT wifi_getApAclDeviceNum(INT apIndex, UINT *output_uint)   
-{
-	if (NULL == output_uint) 
-		return RETURN_ERR;
-	*output_uint=0;
-	return RETURN_ERR;   
-}
-
-// enable kick for devices on acl black list    
-INT wifi_kickApAclAssociatedDevices(INT apIndex, BOOL enable)    
-{
-	char aclArray[512]={0}, *acl=NULL;
-	char assocArray[512]={0}, *asso=NULL;
-	
-	wifi_getApAclDevices( apIndex, aclArray, sizeof(aclArray));
-    wifi_getApDevicesAssociated( apIndex, assocArray, sizeof(assocArray));
-
-	// if there are no devices connected there is nothing to do
-    if (strlen(assocArray) < 17) {
-        return RETURN_OK;
-    }
-   
-    if ( enable == TRUE ) {
-		//kick off the MAC which is in ACL array (deny list)
-		acl = strtok (aclArray,"\r\n");
-		while (acl != NULL) {
-			if(strlen(acl)>=17 && strcasestr(assocArray, acl)) {
-				wifi_kickApAssociatedDevice(apIndex, acl); 
-			}
-			acl = strtok (NULL, "\r\n");
-		}
-    } else {
-		//kick off the MAC which is not in ACL array (allow list)
-		asso = strtok (assocArray,"\r\n");
-		while (asso != NULL) {
-			if(strlen(asso)>=17 && !strcasestr(aclArray, asso)) {
-				wifi_kickApAssociatedDevice(apIndex, asso); 
-			}
-			asso = strtok (NULL, "\r\n");
-		}
-	}	    
-
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].greenfieldEnable = enable;
     return RETURN_OK;
 }
 
-// sets the mac address filter control mode.  0 == filter disabled, 1 == filter as whitelist, 2 == filter as blacklist
-INT wifi_setApMacAddressControlMode(INT apIndex, INT filterMode)
+INT wifi_getRadioIGMPSnoopingEnable(INT radioIndex, BOOL *output_bool)
 {
-	//apply instantly
-	return RETURN_ERR;
-}
-
-// enables internal gateway VLAN mode.  In this mode a Vlan tag is added to upstream (received) data packets before exiting the Wifi driver.  VLAN tags in downstream data are stripped from data packets before transmission.  Default is FALSE. 
-INT wifi_setApVlanEnable(INT apIndex, BOOL VlanEnabled)
-{
-	return RETURN_ERR;
-}      
-
-// gets the vlan ID for this ap from an internal enviornment variable
-INT wifi_getApVlanID(INT apIndex, INT *output_int)
-{
-	if(apIndex==0) {
-		*output_int=100;
-		return RETURN_OK;
-	}
-	return RETURN_ERR;
-}   
-
-// sets the vlan ID for this ap to an internal enviornment variable
-INT wifi_setApVlanID(INT apIndex, INT vlanId)
-{
-	//save the vlanID to config and wait for wifi reset to apply (wifi up module would read this parameters and tag the AP with vlan id)
-	return RETURN_ERR;
-}   
-
-// gets bridgeName, IP address and Subnet. bridgeName is a maximum of 32 characters,
-INT wifi_getApBridgeInfo(INT index, CHAR *bridgeName, CHAR *IP, CHAR *subnet)
-{	
-	errno_t rc = -1;
-	rc = strcpy_s(bridgeName, 32, "br0");
-	ERR_CHK(rc);
-	rc = strcpy_s(IP, 64, "10.0.0.2");
-	ERR_CHK(rc);
-	rc = strcpy_s(subnet, 64, "255.255.255.0");
-	ERR_CHK(rc);
-	
-	return RETURN_ERR;
-}
-
-//sets bridgeName, IP address and Subnet to internal enviornment variables. bridgeName is a maximum of 32 characters, 
-INT wifi_setApBridgeInfo(INT apIndex, CHAR *bridgeName, CHAR *IP, CHAR *subnet)
-{	
-	//save settings, wait for wifi reset or wifi_pushBridgeInfo to apply. 
-	return RETURN_ERR;
-}
-
-// reset the vlan configuration for this ap
-INT wifi_resetApVlanCfg(INT apIndex)
-{
-	//TODO: remove existing vlan for this ap
-    
-    //Reapply vlan settings
-    wifi_pushBridgeInfo(apIndex);
-	
-	return RETURN_ERR;
-}
-
-// creates configuration variables needed for WPA/WPS.  These variables are implementation dependent and in some implementations these variables are used by hostapd when it is started.  Specific variables that are needed are dependent on the hostapd implementation. These variables are set by WPA/WPS security functions in this wifi HAL.  If not needed for a particular implementation this function may simply return no error.
-INT wifi_createHostApdConfig(INT apIndex, BOOL createWpsCfg)
-{	
-	return RETURN_ERR;
-}
-
-// starts hostapd, uses the variables in the hostapd config with format compatible with the specific hostapd implementation
-INT wifi_startHostApd()
-{
-	char cmd[128] = {0};
-	char buf[128] = {0};
-	errno_t rc = -1;
-	
-	rc = strcpy_s(cmd, sizeof(cmd), "hostapd  -B `cat /tmp/conf_filename` -e /nvram/etc/wpa2/entropy -P /tmp/hostapd.pid 1>&2");
-	ERR_CHK(rc);
-	_syscmd(cmd, buf, sizeof(buf));
-	return RETURN_OK;
-}
-
- // stops hostapd	
-INT wifi_stopHostApd()                                        
-{
-	char cmd[128] = {0};
-	char buf[128] = {0};
-	errno_t rc = -1;
-	
-	rc = strcpy_s(cmd, sizeof(cmd), "killall hostapd");
-	ERR_CHK(rc);
-	_syscmd(cmd, buf, sizeof(buf));
-	
-	return RETURN_OK;	
-}
-
-// sets the AP enable status variable for the specified ap.
-INT wifi_setApEnable(INT apIndex, BOOL enable)
-{
-	//Store the AP enable settings and wait for wifi up to apply
-	return RETURN_ERR;
-}      
-
-// Outputs the setting of the internal variable that is set by wifi_setEnable().  
-INT wifi_getApEnable(INT apIndex, BOOL *output_bool)
-{
-	if(!output_bool)
-		return RETURN_ERR;
-	*output_bool=TRUE;	
-	return RETURN_OK;	
-}
-
-// Outputs the AP "Enabled" "Disabled" status from driver 
-INT wifi_getApStatus(INT apIndex, CHAR *output_string) 
-{
-	char cmd[128] = {0};
-	char buf[128] = {0};
-	errno_t rc = -1;
-	
-	rc = sprintf_s(cmd, sizeof(cmd), "ifconfig  | grep %s%d", AP_PREFIX, apIndex);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	_syscmd(cmd, buf, sizeof(buf));
-	
-	if(strlen(buf)>3) 
-	{
-		rc = strcpy_s(output_string, 32, "Up");
-		ERR_CHK(rc);
-	}
-	else
-	{
-		rc = strcpy_s(output_string, 32, "Disable");
-		ERR_CHK(rc);
-	}
-	return RETURN_OK;
-}
-
-//Indicates whether or not beacons include the SSID name.
-// outputs a 1 if SSID on the AP is enabled, else ouputs 0
-INT wifi_getApSsidAdvertisementEnable(INT apIndex, BOOL *output_bool) 
-{
-	//get the running status
-	if(!output_bool)
-		return RETURN_ERR;
-	*output_bool=TRUE;	
-	return RETURN_OK;	
-}
-
-// sets an internal variable for ssid advertisement.  Set to 1 to enable, set to 0 to disable
-INT wifi_setApSsidAdvertisementEnable(INT apIndex, BOOL enable) 
-{
-	//store the config, apply instantly
-	return RETURN_ERR;
-}
-
-//The maximum number of retransmission for a packet. This corresponds to IEEE 802.11 parameter dot11ShortRetryLimit.
-INT wifi_getApRetryLimit(INT apIndex, UINT *output_uint)
-{
-	//get the running status
-	if(!output_uint)
-		return RETURN_ERR;
-	*output_uint=15;	
-	return RETURN_OK;	
-}
-
-INT wifi_setApRetryLimit(INT apIndex, UINT number)
-{
-	//apply instantly
-	return RETURN_ERR;
-}
-
-//Indicates whether this access point supports WiFi Multimedia (WMM) Access Categories (AC).
-INT wifi_getApWMMCapability(INT apIndex, BOOL *output)
-{
-	if(!output)
-		return RETURN_ERR;
-	*output=TRUE;	
-	return RETURN_OK;	
-}
-
-//Indicates whether this access point supports WMM Unscheduled Automatic Power Save Delivery (U-APSD). Note: U-APSD support implies WMM support.
-INT wifi_getApUAPSDCapability(INT apIndex, BOOL *output)
-{
-	//get the running status from driver
-	if(!output)
-		return RETURN_ERR;
-	*output=TRUE;	
-	return RETURN_OK;
-}
-
-//Whether WMM support is currently enabled. When enabled, this is indicated in beacon frames.
-INT wifi_getApWmmEnable(INT apIndex, BOOL *output)
-{
-	//get the running status from driver
-	if(!output)
-		return RETURN_ERR;
-	*output=TRUE;	
-	return RETURN_OK;
-}
-
-// enables/disables WMM on the hardwawre for this AP.  enable==1, disable == 0    
-INT wifi_setApWmmEnable(INT apIndex, BOOL enable)
-{
-	//Save config and apply instantly. 
-	return RETURN_ERR;
-}
-
-//Whether U-APSD support is currently enabled. When enabled, this is indicated in beacon frames. Note: U-APSD can only be enabled if WMM is also enabled.
-INT wifi_getApWmmUapsdEnable(INT apIndex, BOOL *output)
-{
-	//get the running status from driver
-	if(!output)
-		return RETURN_ERR;
-	*output=TRUE;	
-	return RETURN_OK;
-}
-
-// enables/disables Automatic Power Save Delivery on the hardwarwe for this AP
-INT wifi_setApWmmUapsdEnable(INT apIndex, BOOL enable)
-{
-	//save config and apply instantly. 
-	return RETURN_ERR;
-}   
-
-// Sets the WMM ACK polity on the hardware. AckPolicy false means do not acknowledge, true means acknowledge
-INT wifi_setApWmmOgAckPolicy(INT apIndex, INT class, BOOL ackPolicy)  //RDKB
-{
-	//save config and apply instantly. 
-	return RETURN_ERR;
-}
-
-//Enables or disables device isolation.	A value of true means that the devices connected to the Access Point are isolated from all other devices within the home network (as is typically the case for a Wireless Hotspot).	
-INT wifi_getApIsolationEnable(INT apIndex, BOOL *output)
-{
-	//get the running status from driver
-	if(!output)
-		return RETURN_ERR;
-	*output=TRUE;	
-	return RETURN_OK;
-}
-	
-INT wifi_setApIsolationEnable(INT apIndex, BOOL enable)
-{
-	//store the config, apply instantly
-	return RETURN_ERR;
-}
-
-//The maximum number of devices that can simultaneously be connected to the access point. A value of 0 means that there is no specific limit.			
-INT wifi_getApMaxAssociatedDevices(INT apIndex, UINT *output_uint)
-{
-	//get the running status from driver
-	if(!output_uint)
-		return RETURN_ERR;
-	*output_uint=5;	
-	return RETURN_OK;
-}
-
-INT wifi_setApMaxAssociatedDevices(INT apIndex, UINT number)
-{
-	//store to wifi config, apply instantly
-	return RETURN_ERR;
-}
-
-//The HighWatermarkThreshold value that is lesser than or equal to MaxAssociatedDevices. Setting this parameter does not actually limit the number of clients that can associate with this access point as that is controlled by MaxAssociatedDevices.	MaxAssociatedDevices or 50. The default value of this parameter should be equal to MaxAssociatedDevices. In case MaxAssociatedDevices is 0 (zero), the default value of this parameter should be 50. A value of 0 means that there is no specific limit and Watermark calculation algorithm should be turned off.			
-INT wifi_getApAssociatedDevicesHighWatermarkThreshold(INT apIndex, UINT *output_uint)
-{
-	//get the current threshold
-	if(!output_uint)
-		return RETURN_ERR;
-	*output_uint=50;	
-	return RETURN_OK;
-}
-
-INT wifi_setApAssociatedDevicesHighWatermarkThreshold(INT apIndex, UINT Threshold)
-{
-	//store the config, reset threshold, reset AssociatedDevicesHighWatermarkThresholdReached, reset AssociatedDevicesHighWatermarkDate to current time
-	return RETURN_ERR;
-}		
-
-//Number of times the current total number of associated device has reached the HighWatermarkThreshold value. This calculation can be based on the parameter AssociatedDeviceNumberOfEntries as well. Implementation specifics about this parameter are left to the product group and the device vendors. It can be updated whenever there is a new client association request to the access point.	
-INT wifi_getApAssociatedDevicesHighWatermarkThresholdReached(INT apIndex, UINT *output_uint)
-{
-	if(!output_uint)
-		return RETURN_ERR;
-	*output_uint=3;	
-	return RETURN_OK;
-}
-
-//Maximum number of associated devices that have ever associated with the access point concurrently since the last reset of the device or WiFi module.	
-INT wifi_getApAssociatedDevicesHighWatermark(INT apIndex, UINT *output_uint)
-{
-	if(!output_uint)
-		return RETURN_ERR;
-	*output_uint=3;	
-	return RETURN_OK;
-}
-
-//Date and Time at which the maximum number of associated devices ever associated with the access point concurrenlty since the last reset of the device or WiFi module (or in short when was X_COMCAST-COM_AssociatedDevicesHighWatermark updated). This dateTime value is in UTC.	
-INT wifi_getApAssociatedDevicesHighWatermarkDate(INT apIndex, ULONG *output_in_seconds)
-{
-	if(!output_in_seconds)
-		return RETURN_ERR;
-	*output_in_seconds=0;	
-	return RETURN_OK;
-}
-
-//Comma-separated list of strings. Indicates which security modes this AccessPoint instance is capable of supporting. Each list item is an enumeration of: None,WEP-64,WEP-128,WPA-Personal,WPA2-Personal,WPA-WPA2-Personal,WPA-Enterprise,WPA2-Enterprise,WPA-WPA2-Enterprise
-INT wifi_getApSecurityModesSupported(INT apIndex, CHAR *output)
-{
-	errno_t rc = -1;
-	if(!output)
-		return RETURN_ERR;
-	rc = strcpy_s(output, 128, "None,WPA-Personal,WPA2-Personal,WPA-WPA2-Personal,WPA-Enterprise,WPA2-Enterprise,WPA-WPA2-Enterprise");
-	ERR_CHK(rc);
-	return RETURN_OK;
-}		
-
-//The value MUST be a member of the list reported by the ModesSupported parameter. Indicates which security mode is enabled.
-INT wifi_getApSecurityModeEnabled(INT apIndex, CHAR *output)
-{
-	errno_t rc = -1;
-	if(!output)
-		return RETURN_ERR;
-	rc = strcpy_s(output, 128, "WPA-WPA2-Personal");
-	ERR_CHK(rc);
-	return RETURN_OK;
-}
-  
-INT wifi_setApSecurityModeEnabled(INT apIndex, CHAR *encMode)
-{
-	//store settings and wait for wifi up to apply
-	return RETURN_ERR;
-}   
-
-
-//A literal PreSharedKey (PSK) expressed as a hexadecimal string.
-// output_string must be pre-allocated as 64 character string by caller
-// PSK Key of 8 to 63 characters is considered an ASCII string, and 64 characters are considered as HEX value
-INT wifi_getApSecurityPreSharedKey(INT apIndex, CHAR *output_string)
-{	
-	errno_t rc = -1;
-	if(!output_string)
-		return RETURN_ERR;
-	rc = strcpy_s(output_string, 64, "E4A7A43C99DFFA57");
-	ERR_CHK(rc);
-	return RETURN_OK;
-}
-
-// sets an enviornment variable for the psk. Input string preSharedKey must be a maximum of 64 characters
-// PSK Key of 8 to 63 characters is considered an ASCII string, and 64 characters are considered as HEX value
-INT wifi_setApSecurityPreSharedKey(INT apIndex, CHAR *preSharedKey)        
-{	
-	//save to wifi config and hotapd config. wait for wifi reset or hostapd restet to apply
-	return RETURN_ERR;
-}
-
-//A passphrase from which the PreSharedKey is to be generated, for WPA-Personal or WPA2-Personal or WPA-WPA2-Personal security modes.
-// outputs the passphrase, maximum 63 characters
-INT wifi_getApSecurityKeyPassphrase(INT apIndex, CHAR *output_string)
-{	
-	errno_t rc = -1;
-	if(!output_string)
-		return RETURN_ERR;
-	rc = strcpy_s(output_string, 63, "12345678");
-	ERR_CHK(rc);
-	return RETURN_OK;
-}
-
-// sets the passphrase enviornment variable, max 63 characters
-INT wifi_setApSecurityKeyPassphrase(INT apIndex, CHAR *passPhrase)
-{	
-	//save to wifi config and hotapd config. wait for wifi reset or hostapd restet to apply
-	return RETURN_ERR;
-}
-
-//When set to true, this AccessPoint instance's WiFi security settings are reset to their factory default values. The affected settings include ModeEnabled, WEPKey, PreSharedKey and KeyPassphrase.
-INT wifi_setApSecurityReset(INT apIndex)
-{
-	//apply instantly
-	return RETURN_ERR;
-}
-
-//The IP Address and port number of the RADIUS server used for WLAN security. RadiusServerIPAddr is only applicable when ModeEnabled is an Enterprise type (i.e. WPA-Enterprise, WPA2-Enterprise or WPA-WPA2-Enterprise).
-INT wifi_getApSecurityRadiusServer(INT apIndex, CHAR *IP_output, UINT *Port_output, CHAR *RadiusSecret_output)
-{
-	errno_t rc = -1;
-
-	if(!IP_output || !Port_output || !RadiusSecret_output)
-		return RETURN_ERR;
-	rc = strcpy_s(IP_output, 64, "75.56.77.78");
-	ERR_CHK(rc);
-	*Port_output=123;
-	rc = strcpy_s(RadiusSecret_output, 64, "12345678");
-	ERR_CHK(rc);
-	return RETURN_OK;
-}
-
-INT wifi_setApSecurityRadiusServer(INT apIndex, CHAR *IPAddress, UINT port, CHAR *RadiusSecret)
-{
-	//store the paramters, and apply instantly
-	return RETURN_ERR;
-}
-
-INT wifi_getApSecuritySecondaryRadiusServer(INT apIndex, CHAR *IP_output, UINT *Port_output, CHAR *RadiusSecret_output)
-{
-	errno_t rc = -1;
-	if(!IP_output || !Port_output || !RadiusSecret_output)
-		return RETURN_ERR;
-	rc = strcpy_s(IP_output, 64, "75.56.77.78");
-	ERR_CHK(rc);
-	*Port_output=123;
-	rc = strcpy_s(RadiusSecret_output, 64, "12345678");
-	ERR_CHK(rc);
-	return RETURN_OK;
-}
-
-INT wifi_setApSecuritySecondaryRadiusServer(INT apIndex, CHAR *IPAddress, UINT port, CHAR *RadiusSecret)
-{
-	//store the paramters, and apply instantly
-	return RETURN_ERR;
-}
-
-//RadiusSettings
-INT wifi_getApSecurityRadiusSettings(INT apIndex, wifi_radius_setting_t *output)
-{
-	if(!output)
-		return RETURN_ERR;
-	
-	output->RadiusServerRetries=3; 				//Number of retries for Radius requests.
-	output->RadiusServerRequestTimeout=5; 		//Radius request timeout in seconds after which the request must be retransmitted for the # of retries available.	
-	output->PMKLifetime=28800; 					//Default time in seconds after which a Wi-Fi client is forced to ReAuthenticate (def 8 hrs).	
-	output->PMKCaching=FALSE; 					//Enable or disable caching of PMK.	
-	output->PMKCacheInterval=300; 				//Time interval in seconds after which the PMKSA (Pairwise Master Key Security Association) cache is purged (def 5 minutes).	
-	output->MaxAuthenticationAttempts=3; 		//Indicates the # of time, a client can attempt to login with incorrect credentials. When this limit is reached, the client is blacklisted and not allowed to attempt loging into the network. Settings this parameter to 0 (zero) disables the blacklisting feature.
-	output->BlacklistTableTimeout=600; 			//Time interval in seconds for which a client will continue to be blacklisted once it is marked so.	
-	output->IdentityRequestRetryInterval=5; 	//Time Interval in seconds between identity requests retries. A value of 0 (zero) disables it.	
-	output->QuietPeriodAfterFailedAuthentication=5;  	//The enforced quiet period (time interval) in seconds following failed authentication. A value of 0 (zero) disables it.	
-	//snprintf(output->RadiusSecret, 64, "12345678");		//The secret used for handshaking with the RADIUS server [RFC2865]. When read, this parameter returns an empty string, regardless of the actual value.
-	
-	return RETURN_OK;
-}
-
-INT wifi_setApSecurityRadiusSettings(INT apIndex, wifi_radius_setting_t *input)	
-{
-	//store the paramters, and apply instantly
-	return RETURN_ERR;
-}
-
-//Enables or disables WPS functionality for this access point.
-// outputs the WPS enable state of this ap in output_bool 
-INT wifi_getApWpsEnable(INT apIndex, BOOL *output_bool)
-{
-	if(!output_bool)
-		return RETURN_ERR;
-	*output_bool=TRUE;
-	return RETURN_OK;
-}        
-
-// sets the WPS enable enviornment variable for this ap to the value of enableValue, 1==enabled, 0==disabled     
-INT wifi_setApWpsEnable(INT apIndex, BOOL enableValue)
-{
-	//store the paramters, and wait for wifi up to apply
-	return RETURN_ERR;
-}        
-
-//Comma-separated list of strings. Indicates WPS configuration methods supported by the device. Each list item is an enumeration of: USBFlashDrive,Ethernet,ExternalNFCToken,IntegratedNFCToken,NFCInterface,PushButton,PIN
-INT wifi_getApWpsConfigMethodsSupported(INT apIndex, CHAR *output)
-{
-	errno_t rc = -1;
-	if(!output)
-		return RETURN_ERR;
-	rc = strcpy_s(output, 128, "PushButton,PIN");
-	ERR_CHK(rc);
-	return RETURN_OK;
-}			
-
-//Comma-separated list of strings. Each list item MUST be a member of the list reported by the ConfigMethodsSupported parameter. Indicates WPS configuration methods enabled on the device.
-// Outputs a common separated list of the enabled WPS config methods, 64 bytes max
-INT wifi_getApWpsConfigMethodsEnabled(INT apIndex, CHAR *output)
-{
-	errno_t rc = -1;
-	if(!output)
-		return RETURN_ERR;
-	rc = strcpy_s(output, 128, "PushButton,PIN");
-	ERR_CHK(rc);
-	return RETURN_OK;
-}
-
-// sets an enviornment variable that specifies the WPS configuration method(s).  methodString is a comma separated list of methods USBFlashDrive,Ethernet,ExternalNFCToken,IntegratedNFCToken,NFCInterface,PushButton,PIN
-INT wifi_setApWpsConfigMethodsEnabled(INT apIndex, CHAR *methodString)
-{
-	//apply instantly. No setting need to be stored. 
-	return RETURN_ERR;
-}
-
-// outputs the pin value, ulong_pin must be allocated by the caller
-INT wifi_getApWpsDevicePIN(INT apIndex, ULONG *output_ulong)
-{
-	if(!output_ulong)
-		return RETURN_ERR;
-	*output_ulong=45276457;
-	return RETURN_OK;
-}
-
-// set an enviornment variable for the WPS pin for the selected AP. Normally, Device PIN should not be changed.
-INT wifi_setApWpsDevicePIN(INT apIndex, ULONG pin)
-{
-	//set the pin to wifi config and hostpad config. wait for wifi reset or hostapd reset to apply 
-	return RETURN_ERR;
-}    
-
-// Output string is either Not configured or Configured, max 32 characters
-INT wifi_getApWpsConfigurationState(INT apIndex, CHAR *output_string)
-{
-	char cmd[64];
-	char buf[512]={0};
-	char *pos=NULL;
-	errno_t rc = -1;
-
-	rc = strcpy_s(output_string, 64, "Not configured");
-	ERR_CHK(rc);
-
-	rc = sprintf_s(cmd, sizeof(cmd), "hostapd_cli -i %s%d get_config", AP_PREFIX, apIndex);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	_syscmd(cmd,buf, sizeof(buf));
-	
-	if((pos=strstr(buf, "wps_state="))!=NULL) {
-		if (strstr(pos, "configured")!=NULL)
-		{
-			rc = strcpy_s(output_string, 64, "Configured");
-			ERR_CHK(rc);
-		}
-	}
-	return RETURN_OK;
-}
-
-// sets the WPS pin for this AP
-INT wifi_setApWpsEnrolleePin(INT apIndex, CHAR *pin)
-{
-	char cmd[64];
-	char buf[256]={0};
-	BOOL enable;
-	errno_t rc = -1;
-
-	wifi_getApEnable(apIndex, &enable);
-	if (!enable) 
-		return RETURN_ERR; 
-
-	wifi_getApWpsEnable(apIndex, &enable);
-	if (!enable) 
-		return RETURN_ERR; 
-
-	rc = sprintf_s(cmd, 64, "hostapd_cli -i%s%d wps_pin any %s", AP_PREFIX, apIndex, pin);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	_syscmd(cmd,buf, sizeof(buf));
-	
-	if((strstr(buf, "OK"))!=NULL) 
-		return RETURN_OK;
-	else
-		return RETURN_ERR;
-}
-
-// This function is called when the WPS push button has been pressed for this AP
-INT wifi_setApWpsButtonPush(INT apIndex)
-{
-	char cmd[64];
-	char buf[256]={0};
-	BOOL enable;
-	errno_t rc = -1;
-
-	wifi_getApEnable(apIndex, &enable);
-	if (!enable) 
-		return RETURN_ERR; 
-
-	wifi_getApWpsEnable(apIndex, &enable);
-	if (!enable) 
-		return RETURN_ERR; 
-
-	rc = sprintf_s(cmd, 64, "hostapd_cli -i%s%d wps_cancel; hostapd_cli -i%s%d wps_pbc", AP_PREFIX, apIndex, AP_PREFIX, apIndex);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	_syscmd(cmd,buf, sizeof(buf));
-	
-	if((strstr(buf, "OK"))!=NULL) 
-		return RETURN_OK;
-	else
-		return RETURN_ERR;
-}
-
-// cancels WPS mode for this AP
-INT wifi_cancelApWPS(INT apIndex)
-{
-	char cmd[64];
-	char buf[256]={0};
-	errno_t rc = -1;
-
-	rc = sprintf_s(cmd, 64, "hostapd_cli -i%s%d wps_cancel", AP_PREFIX, apIndex);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	_syscmd(cmd,buf, sizeof(buf));
-	
-	if((strstr(buf, "OK"))!=NULL) 
-		return RETURN_OK;
-	else
-		return RETURN_ERR;
-}                                 
-//Get the ApManagementFramePowerControl
-INT wifi_getApManagementFramePowerControl(INT apIndex, INT *output_dBm)
-{
-	if (NULL == output_dBm) 
-		return RETURN_ERR;
-		*output_dBm=0;
-		return RETURN_OK;
-}
-//Set the ApManagementFramePowerControl
-INT wifi_setApManagementFramePowerControl(INT apIndex, INT dBm)	
-{
-	return RETURN_ERR;
-}
-//Device.WiFi.AccessPoint.{i}.AssociatedDevice.*
-//HAL funciton should allocate an data structure array, and return to caller with "associated_dev_array"
-INT wifi_getApAssociatedDeviceDiagnosticResult(INT apIndex, wifi_associated_dev_t **associated_dev_array, UINT *output_array_size)
-{	
-	char cmd[256];    
-    char buf[2048];
-    wifi_associated_dev_t *dev=NULL;
-    unsigned int assoc_cnt = 0;
-    char *pos;
-    FILE *f;
-	char *mac=NULL;
-	char *aid =NULL;
-	char *chan = NULL;
-	char *txrate = NULL;
-	char *rxrate = NULL;
-	char *rssi = NULL;
-	errno_t rc = -1;
-    
-    *output_array_size = 0;
-    *associated_dev_array = NULL;
-   
-    if (apIndex < 0) {
-        return RETURN_ERR;
-    }
-
-    rc = sprintf_s(cmd, sizeof(cmd), "wlanconfig %s%d list sta  2>/dev/null | grep -v HTCAP >/tmp/ap_%d_cli.txt; cat /tmp/ap_%d_cli.txt | wc -l" , AP_PREFIX, apIndex, apIndex, apIndex);
-    if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd,buf,sizeof(buf));
-
-    *output_array_size = atoi(buf);
-
-    if (*output_array_size <= 0) 
-		return RETURN_OK;
-	
-	dev=(wifi_associated_dev_t *) calloc (*output_array_size, sizeof(wifi_associated_dev_t));
-	*associated_dev_array = dev;      
-
-    rc = sprintf_s(cmd, sizeof(cmd), "cat /tmp/ap_%d_cli.txt" , apIndex);
-    if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    if ((f = popen(cmd, "r")) == NULL) {
-        printf("%s: popen %s error\n",__func__, cmd);
-        return -1;
-    }
-
-    while (!feof(f)) {
-        pos = buf;
-        *pos = 0;
-
-        if (fgets(pos,200,f) == NULL) {
-            break;
-        }
-        if (strlen(pos) == 0) {
-            break;
-        }
-        if (assoc_cnt >= *output_array_size) {
-            break;
-        }
-         
-		char *mac = strtok(pos," ");
-		char *aid = strtok(NULL," ");
-		char *chan = strtok(NULL," ");
-		char *txrate = strtok(NULL," ");
-		char *rxrate = strtok(NULL," ");
-		char *rssi = strtok(NULL," ");
-
-		// Should be Mac Address line
-		if (mac) { 
-			sscanf(mac, "%x:%x:%x:%x:%x:%x",
-				   (unsigned int *)&dev[assoc_cnt].cli_MACAddress[0], 
-				   (unsigned int *)&dev[assoc_cnt].cli_MACAddress[1], 
-				   (unsigned int *)&dev[assoc_cnt].cli_MACAddress[2], 
-				   (unsigned int *)&dev[assoc_cnt].cli_MACAddress[3], 
-				   (unsigned int *)&dev[assoc_cnt].cli_MACAddress[4], 
-				   (unsigned int *)&dev[assoc_cnt].cli_MACAddress[5] );
-		}
-
-		rc = memset_s(dev[assoc_cnt].cli_IPAddress, 64, 0, 64);
-		ERR_CHK(rc);
-		dev[assoc_cnt].cli_AuthenticationState = 1;
-
-		dev[assoc_cnt].cli_AuthenticationState =  (rssi != NULL) ? atoi(rssi) - 100 : 0;
-		dev[assoc_cnt].cli_LastDataDownlinkRate =  (txrate != NULL) ? atoi(strtok(txrate,"M")) : 0; 
-		dev[assoc_cnt].cli_LastDataUplinkRate =  (rxrate != NULL) ? atoi(strtok(rxrate,"M")) : 0;
-		
-		//zqiu: TODO: fill up the following items
-		dev[assoc_cnt].cli_SignalStrength=-100;
-		dev[assoc_cnt].cli_Retransmissions=0;
-		dev[assoc_cnt].cli_Active=TRUE;
-		rc = strcpy_s(dev[assoc_cnt].cli_OperatingStandard, 64, "");
-		ERR_CHK(rc);
-		rc = strcpy_s(dev[assoc_cnt].cli_OperatingChannelBandwidth, 64, "20MHz");
-		ERR_CHK(rc);
-		dev[assoc_cnt].cli_SNR=20;
-		rc = strcpy_s(dev[assoc_cnt].cli_InterferenceSources, 64, "");
-		ERR_CHK(rc);
-		dev[assoc_cnt].cli_DataFramesSentAck=0;
-		dev[assoc_cnt].cli_DataFramesSentNoAck=0;
-		dev[assoc_cnt].cli_BytesSent=0;
-		dev[assoc_cnt].cli_BytesReceived=0;
-		dev[assoc_cnt].cli_RSSI=30;
-		
-		assoc_cnt++;      
-        
-    }
-    pclose(f);
-
-	return RETURN_OK;
-}
-
-//Device.WiFi.X_RDKCENTRAL-COM_BandSteering object
-//Device.WiFi.X_RDKCENTRAL-COM_BandSteering.Capability bool r/o
-//To get Band Steering Capability
-INT wifi_getBandSteeringCapability(BOOL *support) {
-	*support=FALSE;
-	return RETURN_OK;
-}
-
-
-//Device.WiFi.X_RDKCENTRAL-COM_BandSteering.Enable bool r/w
-//To get Band Steering enable status
-INT wifi_getBandSteeringEnable(BOOL *enable) {
-	*enable=FALSE;
-	return RETURN_OK;
-}
-
-//To turn on/off Band steering
-INT wifi_setBandSteeringEnable(BOOL enable) {
-	
-	return RETURN_OK;
-}
-
-//Device.WiFi.X_RDKCENTRAL-COM_BandSteering.APGroup string r/w
-//To get Band Steering AP group
-INT wifi_getBandSteeringApGroup(char *output_ApGroup) {
-
-        errno_t rc = -1;
-        if(NULL == output_ApGroup)
-                return RETURN_ERR;
-
-        /*output_ApGroup is obtained as 64 bytes data*/
-        rc = strcpy_s(output_ApGroup, 64, "1,2");
-        ERR_CHK(rc);
-        return RETURN_OK;
-}
-
-//To set Band Steering AP group
-INT wifi_setBandSteeringApGroup(char *ApGroup) {
-
-        return RETURN_OK;
-}
-
-//Device.WiFi.X_RDKCENTRAL-COM_BandSteering.BandSetting.{i}.UtilizationThreshold int r/w
-//to set and read the band steering BandUtilizationThreshold parameters 
-INT wifi_getBandSteeringBandUtilizationThreshold (INT radioIndex, INT *pBuThreshold){
-	
-	return RETURN_ERR;
-}
-
-INT wifi_setBandSteeringBandUtilizationThreshold (INT radioIndex, INT buThreshold){
-	
-	return RETURN_ERR;
-}
-
-//Device.WiFi.X_RDKCENTRAL-COM_BandSteering.BandSetting.{i}.RSSIThreshold int r/w
-//to set and read the band steering RSSIThreshold parameters 
-INT wifi_getBandSteeringRSSIThreshold (INT radioIndex, INT *pRssiThreshold){
-	
-	return RETURN_ERR;
-}
-
-INT wifi_setBandSteeringRSSIThreshold (INT radioIndex, INT rssiThreshold){
-	
-	return RETURN_ERR;
-}
-
-
-//Device.WiFi.X_RDKCENTRAL-COM_BandSteering.BandSetting.{i}.PhyRateThreshold int r/w
-//to set and read the band steering physical modulation rate threshold parameters 
-INT wifi_getBandSteeringPhyRateThreshold (INT radioIndex, INT *pPrThreshold) { //If chip is not support, return -1
-	
-	return RETURN_ERR;
-}
-
-INT wifi_setBandSteeringPhyRateThreshold (INT radioIndex, INT prThreshold) { //If chip is not support, return -1
-	
-	return RETURN_ERR;
-}
-
-//Device.WiFi.X_RDKCENTRAL-COM_BandSteering.BandSetting.{i}.OverloadInactiveTime int r/w 
-//to set and read the inactivity time (in seconds) for steering under overload condition
-INT wifi_getBandSteeringOverloadInactiveTime (INT radioIndex, INT *pPrThreshold) {
-
-        return RETURN_ERR;
-}
-
-INT wifi_setBandSteeringOverloadInactiveTime (INT radioIndex, INT prThreshold) {
-
-        return RETURN_ERR;
-}
-
-//Device.WiFi.X_RDKCENTRAL-COM_BandSteering.BandSetting.{i}.IdleInactiveTime int r/w 
-//to set and read the inactivity time (in seconds) for steering under Idle condition
-INT wifi_getBandSteeringIdleInactiveTime (INT radioIndex, INT *pPrThreshold) {
-
-        return RETURN_ERR;
-}
-
-INT wifi_setBandSteeringIdleInactiveTime (INT radioIndex, INT prThreshold) {
-
-        return RETURN_ERR;
-}
-
-//Device.WiFi.X_RDKCENTRAL-COM_BandSteering.History string r/o
-//pClientMAC[64]
-//pSourceSSIDIndex[64]
-//pDestSSIDIndex[64]
-//pSteeringReason[256]
-INT wifi_getBandSteeringLog(INT record_index, ULONG *pSteeringTime, CHAR *pClientMAC, INT *pSourceSSIDIndex, INT *pDestSSIDIndex, INT *pSteeringReason) { //if no steering or redord_index is out of boundary, return -1. pSteeringTime returns the UTC time in seconds. pClientMAC is pre allocated as 64bytes. pSteeringReason returns the predefined steering trigger reason 
-	errno_t rc = -1;
-	*pSteeringTime=1454685924;
-	/*As pClientMAC is pre allocated as 64 bytes*/
-	rc = strcpy_s(pClientMAC, 64, "14:CF:E2:13:CD:AE");
-	ERR_CHK(rc);
-	*pSourceSSIDIndex = 0;
-	*pDestSSIDIndex = 1;
-	*pSteeringReason = 2;
-	return RETURN_OK;
-}
-
-INT wifi_ifConfigUp(INT apIndex)
-{
-    char cmd[128];
-	char buf[1024];  
-	errno_t rc = -1;
-
-    rc = sprintf_s(cmd, sizeof(cmd), "ifconfig %s%d up 2>/dev/null", AP_PREFIX, apIndex);
-    if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd, buf, sizeof(buf));
-    return 0;
-}
-
-//>> Deprecated. Replace with wifi_applyRadioSettings
-INT wifi_pushBridgeInfo(INT apIndex)
-{
-    char ip[32]; 
-    char subnet[32]; 
-    char bridge[32];
-    int vlanId;
-    char cmd[128];
-    char buf[1024];
-    errno_t rc = -1;
-
-    wifi_getApBridgeInfo(apIndex,bridge,ip,subnet);
-    wifi_getApVlanID(apIndex,&vlanId);
-
-    rc = sprintf_s(cmd, sizeof(cmd), "cfgVlan %s%d %s %d %s ", AP_PREFIX, apIndex, bridge, vlanId, ip);
-    if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd,buf, sizeof(buf));
-
-    return 0;
-}
-
-INT wifi_pushChannel(INT radioIndex, UINT channel)
-{
-    char cmd[128];
-    char buf[1024];
-	int  apIndex;
-	errno_t rc = -1;
-	
-	apIndex=(radioIndex==0)?0:1;	
-	rc = sprintf_s(cmd, sizeof(cmd), "iwconfig %s%d freq %d",AP_PREFIX, apIndex,channel);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-	_syscmd(cmd,buf, sizeof(buf));
-
-    return 0;
-}
-
-INT wifi_pushChannelMode(INT radioIndex)
-{
-	//Apply Channel mode, pure mode, etc that been set by wifi_setRadioChannelMode() instantly
-	return RETURN_ERR;
-}
-
-INT wifi_pushDefaultValues(INT radioIndex)
-{
-    //Apply Comcast specified default radio settings instantly
-	//AMPDU=1
-	//AMPDUFrames=32
-	//AMPDULim=50000
-	//txqueuelen=1000
-    
-    return RETURN_ERR;
-}
-
-INT wifi_pushTxChainMask(INT radioIndex)
-{
-	//Apply default TxChainMask instantly
-	return RETURN_ERR;
-}
-
-INT wifi_pushRxChainMask(INT radioIndex)
-{
-	//Apply default RxChainMask instantly
-	return RETURN_ERR;
-}
-//<<
-
-INT wifi_pushSSID(INT apIndex, CHAR *ssid)
-{
-    char cmd[128];
-    char buf[1024];
-    errno_t rc = -1;
-    
-	rc = sprintf_s(cmd, sizeof(cmd), "iwconfig %s%d essid \"%s\"",AP_PREFIX, apIndex, ssid);
-	if(rc < EOK)
-    {
-        ERR_CHK(rc);
-    }
-    _syscmd(cmd, buf, sizeof(buf));
-
+    if (!output_bool || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_bool = g_radio[radioIndex].igmpSnooping;
     return RETURN_OK;
 }
 
-INT wifi_pushSsidAdvertisementEnable(INT apIndex, BOOL enable)
+INT wifi_setRadioIGMPSnoopingEnable(INT radioIndex, BOOL enable)
 {
-    //Apply default Ssid Advertisement instantly
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].igmpSnooping = enable;
+    return RETURN_OK;
+}
 
-    return RETURN_ERR;
+INT wifi_setRadioStatsEnable(INT radioIndex, BOOL enable)
+{
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].statsEnable = enable;
+    return RETURN_OK;
+}
+
+INT wifi_getRadioResetCount(INT radioIndex, ULONG *output_int)
+{
+    if (!output_int || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_int = g_radio[radioIndex].resetCount;
+    return RETURN_OK;
 }
 
 INT wifi_getRadioUpTime(INT radioIndex, ULONG *output)
 {
-	INT status = RETURN_ERR;
-	*output = 0;
-	return RETURN_ERR;
-}
-
-/****************************************************************************/
-/****************************************************************************/
-
-INT wifi_getRadioExcludeDfs (INT radioIndex, BOOL *output_bool)
-{
+    if (!output || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output = (ULONG)time(NULL) - g_radio[radioIndex].uplTime;
     return RETURN_OK;
 }
 
-INT wifi_setRadioExcludeDfs (INT radioIndex, BOOL enable)
+INT wifi_getRadioChannelWeights(INT radioIndex, ULONG *output_weights)
 {
+    if (!output_weights || !valid_radio(radioIndex)) return RETURN_ERR;
+    *output_weights = g_radio[radioIndex].channelWeights;
     return RETURN_OK;
 }
 
-INT wifi_getApSecurityWpaRekeyInterval (INT apIndex, INT *output_int)
+INT wifi_setRadioChannelWeights(INT radioIndex, const ULONG *output_weights)
 {
-    return RETURN_OK;
-}
-
-INT wifi_setApSecurityWpaRekeyInterval (INT apIndex, INT rekeyInterval)
-{
-    return RETURN_OK;
-}
-
-/* for 2.4GHz, output_weights are for channels: 1, 6, 11
-    for 5GHz, output_weights are for channels: 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140 */
-INT wifi_getRadioChannelWeights (INT radioIndex, ULONG *output_weights)
-{
-    return RETURN_OK;
-}
-
-INT wifi_setRadioChannelWeights (INT radioIndex, const ULONG *output_weights)
-{
-    return RETURN_OK;
-}
-
-INT wifi_setApRadiusTransportInterface (UINT RadiusInterface)
-{
+    if (!output_weights || !valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].channelWeights = *output_weights;
     return RETURN_OK;
 }
 
 INT wifi_getRADIUSAcctEnable(INT band, BOOL *enable)
 {
+    if (!enable || !valid_radio(band)) return RETURN_ERR;
+    *enable = g_radio[band].radiusAcctEnable;
     return RETURN_OK;
 }
 
 INT wifi_setRADIUSAcctEnable(INT band, BOOL enable)
 {
-    return RETURN_OK;
-}
-
-INT wifi_getApSecurityAcctServer(INT apIndex, CHAR *IP_output, UINT *Port_output, CHAR *AcctSecret_output)
-{
-    return RETURN_OK;
-}
-
-INT wifi_setApSecurityAcctServer(INT apIndex, CHAR *IPAddress, UINT port, CHAR *AcctSecret)
-{
-    return RETURN_OK;
-}
-
-INT wifi_getApSecuritySecondaryAcctServer(INT apIndex, CHAR *IP_output, UINT *Port_output, CHAR *AcctSecret_output)
-{
-    return RETURN_OK;
-}
-
-INT wifi_setApSecuritySecondaryAcctServer(INT apIndex, CHAR *IPAddress, UINT port, CHAR *AcctSecret)
-{
+    if (!valid_radio(band)) return RETURN_ERR;
+    g_radio[band].radiusAcctEnable = enable;
     return RETURN_OK;
 }
 
 INT wifi_getAtmBandMWWWeight(INT band, CHAR *mwwWeight)
 {
+    if (!mwwWeight || !valid_radio(band)) return RETURN_ERR;
+    snprintf(mwwWeight, 32, "%s", g_radio[band].atmMwwWeight);
     return RETURN_OK;
 }
 
 INT wifi_setAtmBandMWWWeight(INT band, CHAR *mwwWeight)
 {
+    if (!valid_radio(band) || !mwwWeight) return RETURN_ERR;
+    snprintf(g_radio[band].atmMwwWeight, sizeof(g_radio[0].atmMwwWeight), "%s", mwwWeight);
     return RETURN_OK;
 }
 
-INT wifi_getSupportRatesBitmapControlFeature(BOOL *enable)
+/* ------------------------------------------------------------------ */
+/*  SSID / AP basic                                                    */
+/* ------------------------------------------------------------------ */
+INT wifi_getSSIDRadioIndex(INT ssidIndex, INT *radioIndex)
 {
+    if (!radioIndex || !valid_ap(ssidIndex)) return RETURN_ERR;
+    *radioIndex = g_ap[ssidIndex].radioIndex;
     return RETURN_OK;
 }
 
-/****************************************************************************/
-/****************************************************************************/
-
-BOOL wifi_api_is_device_associated(int ap_index, char *mac)
+INT wifi_getSSIDEnable(INT ssidIndex, BOOL *output_bool)
 {
-    return TRUE;
-}
-
-INT wifi_setClientDetailedStatisticsEnable(INT radioIndex, BOOL enable)
-{
+    if (!output_bool || !valid_ap(ssidIndex)) return RETURN_ERR;
+    *output_bool = g_ap[ssidIndex].ssidEnabled;
     return RETURN_OK;
 }
 
-INT wifi_getVAPTelemetry(UINT apIndex, wifi_VAPTelemetry_t *telemetry)
+INT wifi_setSSIDEnable(INT ssidIndex, BOOL enable)
 {
+    if (!valid_ap(ssidIndex)) return RETURN_ERR;
+    g_ap[ssidIndex].ssidEnabled = enable;
     return RETURN_OK;
 }
 
-void wifi_apDeAuthEvent_callback_register(wifi_apDeAuthEvent_callback callback_proc)
+INT wifi_getSSIDStatus(INT ssidIndex, CHAR *output_string)
 {
-}
-
-INT wifi_dppInitiate(wifi_device_dpp_context_t *ctx)
-{
+    if (!output_string || !valid_ap(ssidIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, g_ap[ssidIndex].ssidEnabled ? "Enabled" : "Disabled");
     return RETURN_OK;
 }
 
-INT wifi_dppReconfigInitiate(wifi_device_dpp_context_t *ctx)
+INT wifi_getSSIDName(INT apIndex, CHAR *output)
 {
+    if (!output || !valid_ap(apIndex)) return RETURN_ERR;
+    snprintf(output, 64, "%s", g_ap[apIndex].ssid);
     return RETURN_OK;
 }
 
-INT wifi_dppCancel(wifi_device_dpp_context_t *ctx)
+INT wifi_setSSIDName(INT apIndex, CHAR *ssid_string)
 {
+    if (!valid_ap(apIndex) || !ssid_string) return RETURN_ERR;
+    snprintf(g_ap[apIndex].ssid, sizeof(g_ap[0].ssid), "%s", ssid_string);
     return RETURN_OK;
-}
-
-INT wifi_dppCreateReconfigContext(INT dppVapIndex, CHAR *PrivateReconfigAccessKey, void **reconf_ctx, char *reconf_pub_key)
-{
-    return RETURN_OK;
-}
-
-INT wifi_dppCreateCSignIntance(INT dppVapIndex, CHAR *PrivateSigningKey, void **csign_inst, unsigned char *sign_key_hash)
-{
-    return RETURN_OK;
-}
-
-INT wifi_dppSendAuthCnf(wifi_device_dpp_context_t *ctx)
-{
-    return RETURN_OK;
-}
-
-INT wifi_dppSendConfigResponse(wifi_device_dpp_context_t *ctx)
-{
-    return RETURN_OK;
-}
-
-INT wifi_dppSendReconfigAuthCnf(wifi_device_dpp_context_t *ctx)
-{
-    return RETURN_OK;
-}
-
-INT wifi_dpp_frame_received_callbacks_register(wifi_dppAuthResponse_callback_t dppAuthCallback,
-                                               wifi_dppConfigRequest_callback_t dppConfigCallback,
-                                               wifi_dppConfigResult_callback_t dppConfigResultCallback,
-                                               wifi_dppReconfigAnnounce_callback_t dppReconfigAnnounceCallback,
-                                               wifi_dppReconfigAuthResponse_callback_t dppReconfigAuthRspCallback)
-{
-    return RETURN_OK;
-}
-
-INT wifi_dppStartReceivingTestFrame(unsigned char *sign_key_hash1, unsigned char *sign_key_hash2)
-{
-    return RETURN_OK;
-}
-
-INT wifi_dppProcessAuthResponse(wifi_device_dpp_context_t *ctx)
-{
-    return RETURN_OK;
-}
-
-INT wifi_dppProcessConfigRequest(wifi_device_dpp_context_t *ctx)
-{
-    return RETURN_OK;
-}
-
-INT wifi_dppProcessConfigResult(wifi_device_dpp_context_t *ctx)
-{
-    return RETURN_OK;
-}
-
-INT wifi_dppProcessReconfigAnnouncement(UCHAR *frame, UINT len, unsigned char *sign_key_hash)
-{
-    return RETURN_OK;
-}
-
-INT wifi_dppProcessReconfigAuthResponse(wifi_device_dpp_context_t *ctx)
-{
-    return RETURN_OK;
-}
-
-/****************************************************************************/
-/****************************************************************************/
-
-/**
- OPENSYNC WIFI HAL EXTENSIONS START
-*/
-
-INT wifi_getRadioChannels(INT radioIndex, wifi_channelMap_t *outputMap, INT outputMapSize)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_chan_eventRegister(wifi_chan_eventCB_t eventCb)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_setNeighborReportActivation(UINT apIndex, BOOL activate)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_getNeighborReportActivation(UINT apIndex, BOOL *activate)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_setBTMRequest(UINT apIndex, CHAR *peerMac, wifi_BTMRequest_t *request)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_setRMBeaconRequest(UINT apIndex, CHAR *peer, wifi_BeaconRequest_t *in_request, UCHAR *out_DialogToken)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_startNeighborScan(INT apIndex, wifi_neighborScanMode_t scan_mode, INT dwell_time, UINT chan_num, UINT *chan_list)
-{
-    return RETURN_OK;
-}
-
-INT wifi_steering_setGroup(UINT steeringgroupIndex, wifi_steering_apConfig_t *cfg_2, wifi_steering_apConfig_t *cfg_5)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_steering_clientSet(UINT steeringgroupIndex, INT apIndex, mac_address_t client_mac, wifi_steering_clientConfig_t *config)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_steering_clientRemove(UINT steeringgroupIndex, INT apIndex, mac_address_t client_mac)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_steering_clientMeasure(UINT steeringgroupIndex, INT apIndex, mac_address_t client_mac)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_steering_clientDisconnect(UINT steeringgroupIndex, INT apIndex, mac_address_t client_mac, wifi_disconnectType_t type, UINT reason)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_steering_eventRegister(wifi_steering_eventCB_t event_cb)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_steering_eventUnregister(void)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_getApAssociatedDeviceRxStatsResult(INT radioIndex, mac_address_t *clientMacAddress, wifi_associated_dev_rate_info_rx_stats_t **stats_array, UINT *output_array_size, ULLONG *handle)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_getApAssociatedDeviceTxStatsResult(INT radioIndex, mac_address_t *clientMacAddress, wifi_associated_dev_rate_info_tx_stats_t **stats_array, UINT *output_array_size, ULLONG *handle)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_delApAclDevices(INT apIndex)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_getRadioChannelStats(INT radioIndex,wifi_channelStats_t *input_output_channelStats_array,INT array_size)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_getApAssociatedDeviceDiagnosticResult2(INT apIndex,wifi_associated_dev2_t **associated_dev_array,UINT *output_array_size)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_pushRadioChannel2(INT radioIndex, UINT channel, UINT channel_width_MHz, UINT csa_beacon_count)
-{
-    return RETURN_ERR;
-}
-
-void wifi_apDisassociatedDevice_callback_register(wifi_apDisassociatedDevice_callback callback_proc)
-{
-    return;
-}
-
-INT wifi_getApMacAddressControlMode(INT apIndex, INT *output_filterMode)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_setApCsaDeauth(INT apIndex, INT mode)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_setApScanFilter(INT apIndex, INT mode, CHAR *essid)
-{
-    return RETURN_ERR;
-}
-
-INT wifi_getNeighboringWiFiStatus(INT radio_index, wifi_neighbor_ap2_t **neighbor_ap_array, UINT *output_array_size)
-{
-    return RETURN_ERR;
 }
 
 INT wifi_getSSIDNameStatus(INT apIndex, CHAR *output_string)
 {
-    return RETURN_ERR;
+    return wifi_getSSIDName(apIndex, output_string);
 }
 
-INT wifi_getApAssociatedDeviceStats(INT apIndex, mac_address_t *clientMacAddress, wifi_associated_dev_stats_t *associated_dev_stats, ULLONG *handle)
+INT wifi_getBaseBSSID(INT ssidIndex, CHAR *output_string)
 {
-    return RETURN_ERR;
+    if (!output_string || !valid_ap(ssidIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, "00:11:22:33:%02x:%02x",
+             (unsigned)(ssidIndex >> 4) & 0xff,
+             (unsigned)(ssidIndex & 0x0f));
+    return RETURN_OK;
 }
 
-INT wifi_getBSSTransitionActivation(UINT apIndex, BOOL *activate)
+INT wifi_getSSIDMACAddress(INT ssidIndex, CHAR *output_string)
 {
+    return wifi_getBaseBSSID(ssidIndex, output_string);
+}
+
+INT wifi_applySSIDSettings2(INT ssidIndex) { return RETURN_OK; }
+
+/* ------------------------------------------------------------------ */
+/*  AP enable / status / name                                          */
+/* ------------------------------------------------------------------ */
+INT wifi_setApEnable(INT apIndex, BOOL enable)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].enabled = enable;
+    return RETURN_OK;
+}
+
+INT wifi_getApEnable(INT apIndex, BOOL *output_bool)
+{
+    if (!output_bool || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_bool = g_ap[apIndex].enabled;
+    return RETURN_OK;
+}
+
+INT wifi_getApStatus(INT apIndex, CHAR *output_string)
+{
+    if (!output_string || !valid_ap(apIndex)) return RETURN_ERR;
+    snprintf(output_string, 32, g_ap[apIndex].enabled ? "Up" : "Down");
+    return RETURN_OK;
+}
+
+INT wifi_getApName(INT apIndex, CHAR *output_string)
+{
+    if (!output_string || !valid_ap(apIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, "ap%d", apIndex);
+    return RETURN_OK;
+}
+
+INT wifi_getIndexFromName(CHAR *inputSsidString, INT *ouput_int)
+{
+    int i;
+    if (!inputSsidString || !ouput_int) return RETURN_ERR;
+    for (i = 0; i < SIM_MAX_APS; i++) {
+        if (strcmp(g_ap[i].ssid, inputSsidString) == 0) {
+            *ouput_int = i;
+            return RETURN_OK;
+        }
+    }
     return RETURN_ERR;
 }
 
 INT wifi_getApIndexFromName(CHAR *inputSsidString, INT *output_int)
 {
-    return RETURN_ERR;
+    return wifi_getIndexFromName(inputSsidString, output_int);
 }
 
-/**
- OPENSYNC WIFI HAL EXTENSIONS END
-*/
-
-
-#ifdef _WIFI_HAL_TEST_
-int main(int argc,char **argv)
+INT wifi_getApRadioIndex(INT apIndex, INT *output_int)
 {
-	int index;
-	INT ret=0;
-    if(argc <= 1) {
-        printf("help\n");
-        //fprintf(stderr,"%s", commands_help);
-
-        exit(-1);
-    } 
-
-    if(strstr(argv[1], "init")!=NULL) {
-        return wifi_init();
-    }
-    else if(strstr(argv[1], "reset")!=NULL) {
-        return wifi_reset();
-    }    
-	
-	index = atoi(argv[2]);
-    if(strstr(argv[1], "getApEnable")!=NULL) {
-        BOOL enable;
-		ret=wifi_getApEnable(index, &enable);
-        printf("%s %d: %d, returns %d\n", argv[1], index, enable, ret);
-    }
-    else if(strstr(argv[1], "setApEnable")!=NULL) {
-        BOOL enable = atoi(argv[3]);
-        ret=wifi_setApEnable(index, enable);
-        printf("%s %d: %d, returns %d\n", argv[1], index, enable, ret);
-    }
-    else if(strstr(argv[1], "getApStatus")!=NULL) {
-        char status[64]; 
-        ret=wifi_getApStatus(index, status);
-        printf("%s %d: %s, returns %d\n", argv[1], index, status, ret);
-    }
-    else if(strstr(argv[1], "getSSIDTrafficStats2")!=NULL) {
-		wifi_ssidTrafficStats2_t stats={0};
-		ret=wifi_getSSIDTrafficStats2(index, &stats); //Tr181
-		printf("%s %d: returns %d\n", argv[1], index, ret);
-		printf("     ssid_BytesSent             =%lu\n", stats.ssid_BytesSent);
-		printf("     ssid_BytesReceived         =%lu\n", stats.ssid_BytesReceived);
-		printf("     ssid_PacketsSent           =%lu\n", stats.ssid_PacketsSent);
-		printf("     ssid_PacketsReceived       =%lu\n", stats.ssid_PacketsReceived);
-		printf("     ssid_RetransCount          =%lu\n", stats.ssid_RetransCount);
-		printf("     ssid_FailedRetransCount    =%lu\n", stats.ssid_FailedRetransCount);
-		printf("     ssid_RetryCount            =%lu\n", stats.ssid_RetryCount);
-		printf("     ssid_MultipleRetryCount    =%lu\n", stats.ssid_MultipleRetryCount);
-		printf("     ssid_ACKFailureCount       =%lu\n", stats.ssid_ACKFailureCount);
-		printf("     ssid_AggregatedPacketCount =%lu\n", stats.ssid_AggregatedPacketCount);
-		printf("     ssid_ErrorsSent            =%lu\n", stats.ssid_ErrorsSent);
-		printf("     ssid_ErrorsReceived        =%lu\n", stats.ssid_ErrorsReceived);
-		printf("     ssid_UnicastPacketsSent    =%lu\n", stats.ssid_UnicastPacketsSent);
-		printf("     ssid_UnicastPacketsReceived    =%lu\n", stats.ssid_UnicastPacketsReceived);
-		printf("     ssid_DiscardedPacketsSent      =%lu\n", stats.ssid_DiscardedPacketsSent);
-		printf("     ssid_DiscardedPacketsReceived  =%lu\n", stats.ssid_DiscardedPacketsReceived);
-		printf("     ssid_MulticastPacketsSent      =%lu\n", stats.ssid_MulticastPacketsSent);
-		printf("     ssid_MulticastPacketsReceived  =%lu\n", stats.ssid_MulticastPacketsReceived);
-		printf("     ssid_BroadcastPacketsSent      =%lu\n", stats.ssid_BroadcastPacketsSent);
-		printf("     ssid_BroadcastPacketsRecevied  =%lu\n", stats.ssid_BroadcastPacketsRecevied);
-		printf("     ssid_UnknownPacketsReceived    =%lu\n", stats.ssid_UnknownPacketsReceived);
-	}
-	else if(strstr(argv[1], "getNeighboringWiFiDiagnosticResult2")!=NULL) {
-		wifi_neighbor_ap2_t *neighbor_ap_array=NULL, *pt=NULL;
-		UINT array_size=0;
-		UINT i=0;
-		ret=wifi_getNeighboringWiFiDiagnosticResult2(index, &neighbor_ap_array, &array_size);
-		printf("%s %d: array_size=%d, returns %d\n", argv[1], index, array_size, ret);
-		for(i=0, pt=neighbor_ap_array; i<array_size; i++, pt++) {	
-			printf("  neighbor %d:\n", i);
-			printf("     ap_SSID                =%s\n", pt->ap_SSID);
-			printf("     ap_BSSID               =%s\n", pt->ap_BSSID);
-			printf("     ap_Mode                =%s\n", pt->ap_Mode);
-			printf("     ap_Channel             =%d\n", pt->ap_Channel);
-			printf("     ap_SignalStrength      =%d\n", pt->ap_SignalStrength);
-			printf("     ap_SecurityModeEnabled =%s\n", pt->ap_SecurityModeEnabled);
-			printf("     ap_EncryptionMode      =%s\n", pt->ap_EncryptionMode);
-			printf("     ap_SupportedStandards  =%s\n", pt->ap_SupportedStandards);
-			printf("     ap_OperatingStandards  =%s\n", pt->ap_OperatingStandards);
-			printf("     ap_OperatingChannelBandwidth   =%s\n", pt->ap_OperatingChannelBandwidth);
-			printf("     ap_SecurityModeEnabled         =%s\n", pt->ap_SecurityModeEnabled);
-			printf("     ap_BeaconPeriod                =%d\n", pt->ap_BeaconPeriod);
-			printf("     ap_Noise                       =%d\n", pt->ap_Noise);
-			printf("     ap_BasicDataTransferRates      =%s\n", pt->ap_BasicDataTransferRates);
-			printf("     ap_SupportedDataTransferRates  =%s\n", pt->ap_SupportedDataTransferRates);
-			printf("     ap_DTIMPeriod                  =%d\n", pt->ap_DTIMPeriod);
-			printf("     ap_ChannelUtilization          =%d\n", pt->ap_ChannelUtilization);			
-		}
-		if(neighbor_ap_array)
-			free(neighbor_ap_array); //make sure to free the list
-	}
-	else if(strstr(argv[1], "getApAssociatedDeviceDiagnosticResult")!=NULL) {
-		wifi_associated_dev_t *associated_dev_array=NULL, *pt=NULL;
-		UINT array_size=0;
-		UINT i=0;
-		ret=wifi_getApAssociatedDeviceDiagnosticResult(index, &associated_dev_array, &array_size);
-		printf("%s %d: array_size=%d, returns %d\n", argv[1], index, array_size, ret);
-		for(i=0, pt=associated_dev_array; i<array_size; i++, pt++) {	
-			printf("  associated_dev %d:\n", i);
-			printf("     cli_OperatingStandard      =%s\n", pt->cli_OperatingStandard);
-			printf("     cli_OperatingChannelBandwidth  =%s\n", pt->cli_OperatingChannelBandwidth);
-			printf("     cli_SNR                    =%d\n", pt->cli_SNR);
-			printf("     cli_InterferenceSources    =%s\n", pt->cli_InterferenceSources);
-			printf("     cli_DataFramesSentAck      =%lu\n", pt->cli_DataFramesSentAck);
-			printf("     cli_DataFramesSentNoAck    =%lu\n", pt->cli_DataFramesSentNoAck);
-			printf("     cli_BytesSent              =%lu\n", pt->cli_BytesSent);
-			printf("     cli_BytesReceived          =%lu\n", pt->cli_BytesReceived);
-			printf("     cli_RSSI                   =%d\n", pt->cli_RSSI);
-			printf("     cli_MinRSSI                =%d\n", pt->cli_MinRSSI);
-			printf("     cli_MaxRSSI                =%d\n", pt->cli_MaxRSSI);
-			printf("     cli_Disassociations        =%d\n", pt->cli_Disassociations);
-			printf("     cli_AuthenticationFailures =%d\n", pt->cli_AuthenticationFailures);
-		}
-		if(associated_dev_array)
-			free(associated_dev_array); //make sure to free the list
-	}
-	return 0;
+    if (!output_int || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_int = g_ap[apIndex].radioIndex;
+    return RETURN_OK;
 }
-#endif
-//<<
+
+INT wifi_setApRadioIndex(INT apIndex, INT radioIndex)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].radioIndex = radioIndex;
+    return RETURN_OK;
+}
+
+INT wifi_getApNumDevicesAssociated(INT apIndex, ULONG *output_ulong)
+{
+    if (!output_ulong) return RETURN_ERR;
+    *output_ulong = 0;
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  SSID advertisement                                                 */
+/* ------------------------------------------------------------------ */
+INT wifi_getApSsidAdvertisementEnable(INT apIndex, BOOL *output_bool)
+{
+    if (!output_bool || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_bool = g_ap[apIndex].ssidAdvertise;
+    return RETURN_OK;
+}
+
+INT wifi_setApSsidAdvertisementEnable(INT apIndex, BOOL enable)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].ssidAdvertise = enable;
+    return RETURN_OK;
+}
+
+INT wifi_pushSsidAdvertisementEnable(INT apIndex, BOOL enable)
+{
+    return wifi_setApSsidAdvertisementEnable(apIndex, enable);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Retry limit                                                        */
+/* ------------------------------------------------------------------ */
+INT wifi_getApRetryLimit(INT apIndex, UINT *output_uint)
+{
+    if (!output_uint || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_uint = g_ap[apIndex].retryLimit;
+    return RETURN_OK;
+}
+
+INT wifi_setApRetryLimit(INT apIndex, UINT number)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].retryLimit = number;
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  WMM                                                                */
+/* ------------------------------------------------------------------ */
+INT wifi_getApWMMCapability(INT apIndex, BOOL *output)
+{
+    if (!output) return RETURN_ERR;
+    *output = TRUE;
+    return RETURN_OK;
+}
+
+INT wifi_getApUAPSDCapability(INT apIndex, BOOL *output)
+{
+    if (!output) return RETURN_ERR;
+    *output = TRUE;
+    return RETURN_OK;
+}
+
+INT wifi_getApWmmEnable(INT apIndex, BOOL *output)
+{
+    if (!output || !valid_ap(apIndex)) return RETURN_ERR;
+    *output = g_ap[apIndex].wmmEnable;
+    return RETURN_OK;
+}
+
+INT wifi_setApWmmEnable(INT apIndex, BOOL enable)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].wmmEnable = enable;
+    return RETURN_OK;
+}
+
+INT wifi_getApWmmUapsdEnable(INT apIndex, BOOL *output)
+{
+    if (!output || !valid_ap(apIndex)) return RETURN_ERR;
+    *output = g_ap[apIndex].wmmUapsd;
+    return RETURN_OK;
+}
+
+INT wifi_setApWmmUapsdEnable(INT apIndex, BOOL enable)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].wmmUapsd = enable;
+    return RETURN_OK;
+}
+
+INT wifi_setApWmmOgAckPolicy(INT apIndex, INT class, BOOL ackPolicy) { return RETURN_OK; }
+
+/* ------------------------------------------------------------------ */
+/*  Isolation / max devices / watermark                               */
+/* ------------------------------------------------------------------ */
+INT wifi_getApIsolationEnable(INT apIndex, BOOL *output)
+{
+    if (!output || !valid_ap(apIndex)) return RETURN_ERR;
+    *output = g_ap[apIndex].isolation;
+    return RETURN_OK;
+}
+
+INT wifi_setApIsolationEnable(INT apIndex, BOOL enable)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].isolation = enable;
+    return RETURN_OK;
+}
+
+INT wifi_getApMaxAssociatedDevices(INT apIndex, UINT *output_uint)
+{
+    if (!output_uint || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_uint = g_ap[apIndex].maxAssocDevices;
+    return RETURN_OK;
+}
+
+INT wifi_setApMaxAssociatedDevices(INT apIndex, UINT number)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].maxAssocDevices = number;
+    return RETURN_OK;
+}
+
+INT wifi_getApAssociatedDevicesHighWatermarkThreshold(INT apIndex, UINT *output_uint)
+{
+    if (!output_uint || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_uint = g_ap[apIndex].hwmThreshold;
+    return RETURN_OK;
+}
+
+INT wifi_setApAssociatedDevicesHighWatermarkThreshold(INT apIndex, UINT Threshold)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].hwmThreshold = Threshold;
+    return RETURN_OK;
+}
+
+INT wifi_getApAssociatedDevicesHighWatermarkThresholdReached(INT apIndex, UINT *output_uint)
+{
+    if (!output_uint || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_uint = g_ap[apIndex].hwmReached;
+    return RETURN_OK;
+}
+
+INT wifi_getApAssociatedDevicesHighWatermark(INT apIndex, UINT *output_uint)
+{
+    if (!output_uint || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_uint = g_ap[apIndex].hwm;
+    return RETURN_OK;
+}
+
+INT wifi_getApAssociatedDevicesHighWatermarkDate(INT apIndex, ULONG *output_in_seconds)
+{
+    if (!output_in_seconds || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_in_seconds = g_ap[apIndex].highWatermarkDate;
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Security                                                           */
+/* ------------------------------------------------------------------ */
+INT wifi_getApSecurityModesSupported(INT apIndex, CHAR *output)
+{
+    if (!output) return RETURN_ERR;
+    snprintf(output, 128, "None,WPA-Personal,WPA2-Personal,WPA-WPA2-Personal,WPA-Enterprise,WPA2-Enterprise");
+    return RETURN_OK;
+}
+
+INT wifi_getApSecurityModeEnabled(INT apIndex, CHAR *output)
+{
+    if (!output || !valid_ap(apIndex)) return RETURN_ERR;
+    snprintf(output, 64, "%s", g_ap[apIndex].secModeEnabled);
+    return RETURN_OK;
+}
+
+INT wifi_setApSecurityModeEnabled(INT apIndex, CHAR *encMode)
+{
+    if (!valid_ap(apIndex) || !encMode) return RETURN_ERR;
+    snprintf(g_ap[apIndex].secModeEnabled,
+             sizeof(g_ap[0].secModeEnabled), "%s", encMode);
+    return RETURN_OK;
+}
+
+INT wifi_getApSecurityPreSharedKey(INT apIndex, CHAR *output_string)
+{
+    if (!output_string || !valid_ap(apIndex)) return RETURN_ERR;
+    snprintf(output_string, 128, "%s", g_ap[apIndex].preSharedKey);
+    return RETURN_OK;
+}
+
+INT wifi_setApSecurityPreSharedKey(INT apIndex, CHAR *preSharedKey)
+{
+    if (!valid_ap(apIndex) || !preSharedKey) return RETURN_ERR;
+    snprintf(g_ap[apIndex].preSharedKey,
+             sizeof(g_ap[0].preSharedKey), "%s", preSharedKey);
+    return RETURN_OK;
+}
+
+INT wifi_getApSecurityKeyPassphrase(INT apIndex, CHAR *output_string)
+{
+    if (!output_string || !valid_ap(apIndex)) return RETURN_ERR;
+    snprintf(output_string, 128, "%s", g_ap[apIndex].keyPassphrase);
+    return RETURN_OK;
+}
+
+INT wifi_setApSecurityKeyPassphrase(INT apIndex, CHAR *passPhrase)
+{
+    if (!valid_ap(apIndex) || !passPhrase) return RETURN_ERR;
+    snprintf(g_ap[apIndex].keyPassphrase,
+             sizeof(g_ap[0].keyPassphrase), "%s", passPhrase);
+    return RETURN_OK;
+}
+
+INT wifi_setApSecurityReset(INT apIndex) { return RETURN_OK; }
+
+INT wifi_getApSecurityRadiusServer(INT apIndex, CHAR *IP_output, UINT *Port_output,
+                                   CHAR *RadiusSecret_output)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    if (IP_output)   snprintf(IP_output, 64, "%s", g_ap[apIndex].radiusIP);
+    if (Port_output) *Port_output = g_ap[apIndex].radiusPort;
+    if (RadiusSecret_output) snprintf(RadiusSecret_output, 64, "%s", g_ap[apIndex].radiusSecret);
+    return RETURN_OK;
+}
+
+INT wifi_setApSecurityRadiusServer(INT apIndex, CHAR *IPAddress, UINT port,
+                                   CHAR *RadiusSecret)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    if (IPAddress)    snprintf(g_ap[apIndex].radiusIP, 64, "%s", IPAddress);
+    g_ap[apIndex].radiusPort = port;
+    if (RadiusSecret) snprintf(g_ap[apIndex].radiusSecret, 64, "%s", RadiusSecret);
+    return RETURN_OK;
+}
+
+INT wifi_getApSecuritySecondaryRadiusServer(INT apIndex, CHAR *IP_output, UINT *Port_output,
+                                            CHAR *RadiusSecret_output)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    if (IP_output)   snprintf(IP_output, 64, "%s", g_ap[apIndex].radiusIP2);
+    if (Port_output) *Port_output = g_ap[apIndex].radiusPort2;
+    if (RadiusSecret_output) snprintf(RadiusSecret_output, 64, "%s", g_ap[apIndex].radiusSecret2);
+    return RETURN_OK;
+}
+
+INT wifi_setApSecuritySecondaryRadiusServer(INT apIndex, CHAR *IPAddress, UINT port,
+                                            CHAR *RadiusSecret)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    if (IPAddress)    snprintf(g_ap[apIndex].radiusIP2, 64, "%s", IPAddress);
+    g_ap[apIndex].radiusPort2 = port;
+    if (RadiusSecret) snprintf(g_ap[apIndex].radiusSecret2, 64, "%s", RadiusSecret);
+    return RETURN_OK;
+}
+
+INT wifi_getApSecurityRadiusSettings(INT apIndex, wifi_radius_setting_t *output)
+{
+    if (!output || !valid_ap(apIndex)) return RETURN_ERR;
+    *output = g_ap[apIndex].radiusSettings;
+    return RETURN_OK;
+}
+
+INT wifi_setApSecurityRadiusSettings(INT apIndex, wifi_radius_setting_t *input)
+{
+    if (!input || !valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].radiusSettings = *input;
+    return RETURN_OK;
+}
+
+INT wifi_getApSecurityAcctServer(INT apIndex, CHAR *IP_output, UINT *Port_output,
+                                 CHAR *AcctSecret_output)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    if (IP_output)   snprintf(IP_output, 64, "%s", g_ap[apIndex].acctIP);
+    if (Port_output) *Port_output = g_ap[apIndex].acctPort;
+    if (AcctSecret_output) snprintf(AcctSecret_output, 64, "%s", g_ap[apIndex].acctSecret);
+    return RETURN_OK;
+}
+
+INT wifi_setApSecurityAcctServer(INT apIndex, CHAR *IPAddress, UINT port, CHAR *AcctSecret)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    if (IPAddress)   snprintf(g_ap[apIndex].acctIP, 64, "%s", IPAddress);
+    g_ap[apIndex].acctPort = port;
+    if (AcctSecret)  snprintf(g_ap[apIndex].acctSecret, 64, "%s", AcctSecret);
+    return RETURN_OK;
+}
+
+INT wifi_getApSecuritySecondaryAcctServer(INT apIndex, CHAR *IP_output, UINT *Port_output,
+                                          CHAR *AcctSecret_output)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    if (IP_output)   snprintf(IP_output, 64, "%s", g_ap[apIndex].acctIP2);
+    if (Port_output) *Port_output = g_ap[apIndex].acctPort2;
+    if (AcctSecret_output) snprintf(AcctSecret_output, 64, "%s", g_ap[apIndex].acctSecret2);
+    return RETURN_OK;
+}
+
+INT wifi_setApSecuritySecondaryAcctServer(INT apIndex, CHAR *IPAddress, UINT port,
+                                          CHAR *AcctSecret)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    if (IPAddress)   snprintf(g_ap[apIndex].acctIP2, 64, "%s", IPAddress);
+    g_ap[apIndex].acctPort2 = port;
+    if (AcctSecret)  snprintf(g_ap[apIndex].acctSecret2, 64, "%s", AcctSecret);
+    return RETURN_OK;
+}
+
+INT wifi_getApSecurityMFPConfig(INT apIndex, CHAR *output_string)
+{
+    if (!output_string || !valid_ap(apIndex)) return RETURN_ERR;
+    snprintf(output_string, 64, "%s", g_ap[apIndex].mfpConfig);
+    return RETURN_OK;
+}
+
+INT wifi_setApSecurityMFPConfig(INT apIndex, CHAR *MfpConfig)
+{
+    if (!valid_ap(apIndex) || !MfpConfig) return RETURN_ERR;
+    snprintf(g_ap[apIndex].mfpConfig, sizeof(g_ap[0].mfpConfig), "%s", MfpConfig);
+    return RETURN_OK;
+}
+
+INT wifi_getApSecurityWpaRekeyInterval(INT apIndex, INT *output_int)
+{
+    if (!output_int || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_int = g_ap[apIndex].wpaRekeyInterval;
+    return RETURN_OK;
+}
+
+INT wifi_setApSecurityWpaRekeyInterval(INT apIndex, INT rekeyInterval)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].wpaRekeyInterval = rekeyInterval;
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  WPS                                                                */
+/* ------------------------------------------------------------------ */
+INT wifi_getApWpsEnable(INT apIndex, BOOL *output_bool)
+{
+    if (!output_bool || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_bool = g_ap[apIndex].wpsEnable;
+    return RETURN_OK;
+}
+
+INT wifi_setApWpsEnable(INT apIndex, BOOL enableValue)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].wpsEnable = enableValue;
+    return RETURN_OK;
+}
+
+INT wifi_getApWpsConfigMethodsSupported(INT apIndex, CHAR *output)
+{
+    if (!output) return RETURN_ERR;
+    snprintf(output, 64, "PushButton,PIN");
+    return RETURN_OK;
+}
+
+INT wifi_getApWpsConfigMethodsEnabled(INT apIndex, CHAR *output)
+{
+    if (!output || !valid_ap(apIndex)) return RETURN_ERR;
+    snprintf(output, 64, "%s", g_ap[apIndex].wpsConfigMethods);
+    return RETURN_OK;
+}
+
+INT wifi_setApWpsConfigMethodsEnabled(INT apIndex, CHAR *methodString)
+{
+    if (!valid_ap(apIndex) || !methodString) return RETURN_ERR;
+    snprintf(g_ap[apIndex].wpsConfigMethods,
+             sizeof(g_ap[0].wpsConfigMethods), "%s", methodString);
+    return RETURN_OK;
+}
+
+INT wifi_getApWpsDevicePIN(INT apIndex, ULONG *output_ulong)
+{
+    if (!output_ulong || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_ulong = g_ap[apIndex].wpsPin;
+    return RETURN_OK;
+}
+
+INT wifi_setApWpsDevicePIN(INT apIndex, ULONG pin)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].wpsPin = pin;
+    return RETURN_OK;
+}
+
+INT wifi_getApWpsConfigurationState(INT apIndex, CHAR *output_string)
+{
+    if (!output_string) return RETURN_ERR;
+    snprintf(output_string, 64, "Not configured");
+    return RETURN_OK;
+}
+
+INT wifi_setApWpsEnrolleePin(INT apIndex, CHAR *pin)    { return RETURN_OK; }
+INT wifi_setApWpsButtonPush(INT apIndex)                { return RETURN_OK; }
+INT wifi_cancelApWPS(INT apIndex)                       { return RETURN_OK; }
+
+/* ------------------------------------------------------------------ */
+/*  ACL                                                                */
+/* ------------------------------------------------------------------ */
+INT wifi_getApMacAddressControlMode(INT apIndex, INT *output_filterMode)
+{
+    if (!output_filterMode || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_filterMode = g_ap[apIndex].aclFilterMode;
+    return RETURN_OK;
+}
+
+INT wifi_setApMacAddressControlMode(INT apIndex, INT filterMode)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].aclFilterMode = filterMode;
+    return RETURN_OK;
+}
+
+INT wifi_getApAclDevices(INT apIndex, CHAR *macArray, UINT buf_size)
+{
+    if (!macArray || !valid_ap(apIndex)) return RETURN_ERR;
+    snprintf(macArray, buf_size, "%s", g_ap[apIndex].aclDevices);
+    return RETURN_OK;
+}
+
+INT wifi_addApAclDevice(INT apIndex, CHAR *DeviceMacAddress)
+{
+    if (!valid_ap(apIndex) || !DeviceMacAddress) return RETURN_ERR;
+    /* append if not duplicate */
+    if (!strstr(g_ap[apIndex].aclDevices, DeviceMacAddress)) {
+        if (g_ap[apIndex].aclDevices[0] != '\0') {
+            strncat(g_ap[apIndex].aclDevices, "\n",
+                    sizeof(g_ap[0].aclDevices) - strlen(g_ap[apIndex].aclDevices) - 1);
+        }
+        strncat(g_ap[apIndex].aclDevices, DeviceMacAddress,
+                sizeof(g_ap[0].aclDevices) - strlen(g_ap[apIndex].aclDevices) - 1);
+        g_ap[apIndex].aclDeviceNum++;
+    }
+    return RETURN_OK;
+}
+
+INT wifi_delApAclDevice(INT apIndex, CHAR *DeviceMacAddress)
+{
+    if (!valid_ap(apIndex) || !DeviceMacAddress) return RETURN_ERR;
+    char *p = strstr(g_ap[apIndex].aclDevices, DeviceMacAddress);
+    if (p) {
+        size_t len = strlen(DeviceMacAddress);
+        if (*(p + len) == '\n') len++;
+        memmove(p, p + len, strlen(p + len) + 1);
+        if (g_ap[apIndex].aclDeviceNum > 0) g_ap[apIndex].aclDeviceNum--;
+    }
+    return RETURN_OK;
+}
+
+INT wifi_delApAclDevices(INT apIndex)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].aclDevices[0] = '\0';
+    g_ap[apIndex].aclDeviceNum  = 0;
+    return RETURN_OK;
+}
+
+INT wifi_getApAclDeviceNum(INT apIndex, UINT *output_uint)
+{
+    if (!output_uint || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_uint = g_ap[apIndex].aclDeviceNum;
+    return RETURN_OK;
+}
+
+INT wifi_kickApAclAssociatedDevices(INT apIndex, BOOL enable) { return RETURN_OK; }
+
+/* ------------------------------------------------------------------ */
+/*  Kick / devices associated                                          */
+/* ------------------------------------------------------------------ */
+INT wifi_getApDevicesAssociated(INT apIndex, CHAR *macArray, UINT buf_size)
+{
+    if (!macArray) return RETURN_ERR;
+    macArray[0] = '\0';
+    return RETURN_OK;
+}
+
+INT wifi_kickApAssociatedDevice(INT apIndex, CHAR *client_mac) { return RETURN_OK; }
+INT wifi_kickAssociatedDevice(INT apIndex, wifi_device_t *device) { return RETURN_OK; }
+
+INT wifi_getAllAssociatedDeviceDetail(INT apIndex, ULONG *output_ulong,
+                                     wifi_device_t **output_struct)
+{
+    if (output_ulong) *output_ulong = 0;
+    if (output_struct) *output_struct = NULL;
+    return RETURN_OK;
+}
+
+INT wifi_getAssociatedDeviceDetail(INT apIndex, INT devIndex,
+                                   wifi_device_t *output_struct)
+{
+    if (!output_struct) return RETURN_ERR;
+    memset(output_struct, 0, sizeof(*output_struct));
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  VLAN / bridge                                                      */
+/* ------------------------------------------------------------------ */
+INT wifi_setApVlanEnable(INT apIndex, BOOL VlanEnabled) { return RETURN_OK; }
+
+INT wifi_getApVlanID(INT apIndex, INT *output_int)
+{
+    if (!output_int || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_int = g_ap[apIndex].vlanId;
+    return RETURN_OK;
+}
+
+INT wifi_setApVlanID(INT apIndex, INT vlanId)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].vlanId = vlanId;
+    return RETURN_OK;
+}
+
+INT wifi_getApBridgeInfo(INT index, CHAR *bridgeName, CHAR *IP, CHAR *subnet)
+{
+    if (!valid_ap(index)) return RETURN_ERR;
+    if (bridgeName) snprintf(bridgeName, 32, "%s", g_ap[index].bridgeName);
+    if (IP)         snprintf(IP,         32, "%s", g_ap[index].bridgeIP);
+    if (subnet)     snprintf(subnet,     32, "%s", g_ap[index].bridgeSubnet);
+    return RETURN_OK;
+}
+
+INT wifi_setApBridgeInfo(INT apIndex, CHAR *bridgeName, CHAR *IP, CHAR *subnet)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    if (bridgeName) snprintf(g_ap[apIndex].bridgeName, 32, "%s", bridgeName);
+    if (IP)         snprintf(g_ap[apIndex].bridgeIP,   32, "%s", IP);
+    if (subnet)     snprintf(g_ap[apIndex].bridgeSubnet, 32, "%s", subnet);
+    return RETURN_OK;
+}
+
+INT wifi_resetApVlanCfg(INT apIndex) { return RETURN_OK; }
+
+/* ------------------------------------------------------------------ */
+/*  Beacon / DTIM                                                      */
+/* ------------------------------------------------------------------ */
+INT wifi_getApBeaconType(INT apIndex, CHAR *output_string)
+{
+    if (!output_string || !valid_ap(apIndex)) return RETURN_ERR;
+    snprintf(output_string, 32, "%s", g_ap[apIndex].beaconType);
+    return RETURN_OK;
+}
+
+INT wifi_setApBeaconType(INT apIndex, CHAR *beaconTypeString)
+{
+    if (!valid_ap(apIndex) || !beaconTypeString) return RETURN_ERR;
+    snprintf(g_ap[apIndex].beaconType, sizeof(g_ap[0].beaconType), "%s", beaconTypeString);
+    return RETURN_OK;
+}
+
+INT wifi_setApBeaconInterval(INT apIndex, INT beaconInterval)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].beaconInterval = beaconInterval;
+    return RETURN_OK;
+}
+
+INT wifi_setApBeaconRate(INT radioIndex, CHAR *beaconRate)
+{
+    if (!valid_ap(radioIndex) || !beaconRate) return RETURN_ERR;
+    snprintf(g_ap[radioIndex].beaconRate, sizeof(g_ap[0].beaconRate), "%s", beaconRate);
+    return RETURN_OK;
+}
+
+INT wifi_getApBeaconRate(INT apIndex, CHAR *output_string) /* alias used by CLI */
+{
+    if (!output_string || !valid_ap(apIndex)) return RETURN_ERR;
+    snprintf(output_string, 32, "%s", g_ap[apIndex].beaconRate);
+    return RETURN_OK;
+}
+
+INT wifi_setApDTIMInterval(INT apIndex, INT dtimInterval)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].dtimInterval = dtimInterval;
+    return RETURN_OK;
+}
+
+INT wifi_setDTIMInterval(INT apIndex, INT dtimInterval)
+{
+    return wifi_setApDTIMInterval(apIndex, dtimInterval);
+}
+
+/* ------------------------------------------------------------------ */
+/*  RTS threshold                                                      */
+/* ------------------------------------------------------------------ */
+INT wifi_getApRtsThresholdSupported(INT apIndex, BOOL *output_bool)
+{
+    if (!output_bool) return RETURN_ERR;
+    *output_bool = TRUE;
+    return RETURN_OK;
+}
+
+INT wifi_setApRtsThreshold(INT apIndex, UINT threshold) { return RETURN_OK; }
+
+/* ------------------------------------------------------------------ */
+/*  Encryption mode                                                    */
+/* ------------------------------------------------------------------ */
+INT wifi_getApWpaEncryptionMode(INT apIndex, CHAR *output_string)
+{
+    if (!output_string || !valid_ap(apIndex)) return RETURN_ERR;
+    snprintf(output_string, 32, "%s", g_ap[apIndex].wpaEncMode);
+    return RETURN_OK;
+}
+
+INT wifi_setApWpaEncryptionMode(INT apIndex, CHAR *encMode)
+{
+    if (!valid_ap(apIndex) || !encMode) return RETURN_ERR;
+    snprintf(g_ap[apIndex].wpaEncMode, sizeof(g_ap[0].wpaEncMode), "%s", encMode);
+    return RETURN_OK;
+}
+
+INT wifi_removeApSecVaribles(INT apIndex)   { return RETURN_OK; }
+INT wifi_disableApEncryption(INT apIndex)   { return RETURN_OK; }
+INT wifi_setApAuthMode(INT apIndex, INT mode) { return RETURN_OK; }
+INT wifi_setApBasicAuthenticationMode(INT apIndex, CHAR *authMode) { return RETURN_OK; }
+INT wifi_getApBasicAuthenticationMode(INT apIndex, CHAR *authMode)
+{
+    if (!authMode) return RETURN_ERR;
+    snprintf(authMode, 32, "None");
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Management frame power                                             */
+/* ------------------------------------------------------------------ */
+INT wifi_getApManagementFramePowerControl(INT apIndex, INT *output_dBm)
+{
+    if (!output_dBm || !valid_ap(apIndex)) return RETURN_ERR;
+    *output_dBm = g_ap[apIndex].mgmtPowerControl;
+    return RETURN_OK;
+}
+
+INT wifi_setApManagementFramePowerControl(INT apIndex, INT dBm)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].mgmtPowerControl = dBm;
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  BSS Transition / Neighbor report                                   */
+/* ------------------------------------------------------------------ */
+INT wifi_setBSSTransitionActivation(UINT apIndex, BOOL activate)
+{
+    if (!valid_ap((INT)apIndex)) return RETURN_ERR;
+    g_ap[apIndex].bssTransitionActivate = activate;
+    return RETURN_OK;
+}
+
+INT wifi_getBSSTransitionActivation(UINT apIndex, BOOL *activate)
+{
+    if (!activate || !valid_ap((INT)apIndex)) return RETURN_ERR;
+    *activate = g_ap[apIndex].bssTransitionActivate;
+    return RETURN_OK;
+}
+
+INT wifi_setNeighborReportActivation(UINT apIndex, BOOL activate)
+{
+    if (!valid_ap((INT)apIndex)) return RETURN_ERR;
+    g_ap[apIndex].neighborReportActivate = activate;
+    return RETURN_OK;
+}
+
+INT wifi_getNeighborReportActivation(UINT apIndex, BOOL *activate)
+{
+    if (!activate || !valid_ap((INT)apIndex)) return RETURN_ERR;
+    *activate = g_ap[apIndex].neighborReportActivate;
+    return RETURN_OK;
+}
+
+INT wifi_setApCsaDeauth(INT apIndex, INT mode)
+{
+    if (!valid_ap(apIndex)) return RETURN_ERR;
+    g_ap[apIndex].csaDeauth = mode;
+    return RETURN_OK;
+}
+
+INT wifi_setApScanFilter(INT apIndex, INT mode, CHAR *essid) { return RETURN_OK; }
+INT wifi_setBTMRequest(UINT apIndex, CHAR *peerMac, wifi_BTMRequest_t *request)  { return RETURN_OK; }
+INT wifi_setRMBeaconRequest(UINT apIndex, CHAR *peer, wifi_BeaconRequest_t *in_request, UCHAR *out_DialogToken) { return RETURN_OK; }
+INT wifi_startNeighborScan(INT apIndex, wifi_neighborScanMode_t scan_mode, INT dwell_time, UINT chan_num, UINT *chan_list) { return RETURN_OK; }
+
+/* ------------------------------------------------------------------ */
+/*  Associated device diagnostics (empty -- no simulated clients)      */
+/* ------------------------------------------------------------------ */
+INT wifi_getApAssociatedDeviceDiagnosticResult(INT apIndex,
+    wifi_associated_dev_t **associated_dev_array, UINT *output_array_size)
+{
+    if (associated_dev_array) *associated_dev_array = NULL;
+    if (output_array_size)    *output_array_size    = 0;
+    return RETURN_OK;
+}
+
+INT wifi_getApAssociatedDeviceDiagnosticResult2(INT apIndex,
+    wifi_associated_dev2_t **associated_dev_array, UINT *output_array_size)
+{
+    if (associated_dev_array) *associated_dev_array = NULL;
+    if (output_array_size)    *output_array_size    = 0;
+    return RETURN_OK;
+}
+
+INT wifi_getApAssociatedDeviceDiagnosticResult3(INT apIndex,
+    wifi_associated_dev3_t **associated_dev_array, UINT *output_array_size)
+{
+    if (associated_dev_array) *associated_dev_array = NULL;
+    if (output_array_size)    *output_array_size    = 0;
+    return RETURN_OK;
+}
+
+INT wifi_getApInactiveAssociatedDeviceDiagnosticResult(char *filename,
+    wifi_associated_dev3_t **associated_dev_array, UINT *output_array_size)
+{
+    if (associated_dev_array) *associated_dev_array = NULL;
+    if (output_array_size)    *output_array_size    = 0;
+    return RETURN_OK;
+}
+
+INT wifi_getApAssociatedClientDiagnosticResult(INT apIndex, char *mac_addr,
+    wifi_associated_dev3_t *dev_conn)
+{
+    if (!dev_conn) return RETURN_ERR;
+    memset(dev_conn, 0, sizeof(*dev_conn));
+    return RETURN_OK;
+}
+
+INT wifi_getApAssociatedDeviceStats(INT apIndex, mac_address_t *clientMacAddress,
+    wifi_associated_dev_stats_t *associated_dev_stats, ULLONG *handle)
+{
+    if (!associated_dev_stats) return RETURN_ERR;
+    memset(associated_dev_stats, 0, sizeof(*associated_dev_stats));
+    return RETURN_OK;
+}
+
+INT wifi_getApAssociatedDeviceRxStatsResult(INT radioIndex, mac_address_t *clientMacAddress,
+    wifi_associated_dev_rate_info_rx_stats_t **stats_array, UINT *output_array_size, ULLONG *handle)
+{
+    if (stats_array)        *stats_array        = NULL;
+    if (output_array_size)  *output_array_size  = 0;
+    return RETURN_OK;
+}
+
+INT wifi_getApAssociatedDeviceTxStatsResult(INT radioIndex, mac_address_t *clientMacAddress,
+    wifi_associated_dev_rate_info_tx_stats_t **stats_array, UINT *output_array_size, ULLONG *handle)
+{
+    if (stats_array)        *stats_array        = NULL;
+    if (output_array_size)  *output_array_size  = 0;
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Neighbor WiFi scan results                                         */
+/* ------------------------------------------------------------------ */
+INT wifi_getNeighboringWiFiDiagnosticResult2(INT radioIndex,
+    wifi_neighbor_ap2_t **neighbor_ap_array, UINT *output_array_size)
+{
+    if (neighbor_ap_array) *neighbor_ap_array = NULL;
+    if (output_array_size) *output_array_size = 0;
+    return RETURN_OK;
+}
+
+INT wifi_getNeighboringWiFiDiagnosticResult(wifi_neighbor_ap_t **neighbor_ap_array,
+    UINT *output_array_size)
+{
+    if (neighbor_ap_array) *neighbor_ap_array = NULL;
+    if (output_array_size) *output_array_size = 0;
+    return RETURN_OK;
+}
+
+INT wifi_getNeighboringWiFiStatus(INT radio_index,
+    wifi_neighbor_ap2_t **neighbor_ap_array, UINT *output_array_size)
+{
+    if (neighbor_ap_array) *neighbor_ap_array = NULL;
+    if (output_array_size) *output_array_size = 0;
+    return RETURN_OK;
+}
+
+INT wifi_getRadioChannelStats(INT radioIndex,
+    wifi_channelStats_t *input_output_channelStats_array, INT array_size)
+{
+    if (input_output_channelStats_array && array_size > 0)
+        memset(input_output_channelStats_array, 0,
+               (size_t)array_size * sizeof(*input_output_channelStats_array));
+    return RETURN_OK;
+}
+
+INT wifi_getRadioChannels(INT radioIndex, wifi_channelMap_t *outputMap, INT outputMapSize)
+{
+    if (!outputMap || outputMapSize <= 0) return RETURN_ERR;
+    memset(outputMap, 0, (size_t)outputMapSize * sizeof(*outputMap));
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Band steering                                                      */
+/* ------------------------------------------------------------------ */
+INT wifi_getBandSteeringCapability(BOOL *support)
+{
+    if (!support) return RETURN_ERR;
+    *support = TRUE;
+    return RETURN_OK;
+}
+
+INT wifi_getBandSteeringEnable(BOOL *enable)
+{
+    if (!enable) return RETURN_ERR;
+    *enable = g_bsEnable;
+    return RETURN_OK;
+}
+
+INT wifi_setBandSteeringEnable(BOOL enable)
+{
+    g_bsEnable = enable;
+    return RETURN_OK;
+}
+
+INT wifi_getBandSteeringApGroup(char *output_ApGroup)
+{
+    if (!output_ApGroup) return RETURN_ERR;
+    snprintf(output_ApGroup, 256, "%s", g_bsApGroup);
+    return RETURN_OK;
+}
+
+INT wifi_setBandSteeringApGroup(char *ApGroup)
+{
+    if (!ApGroup) return RETURN_ERR;
+    snprintf(g_bsApGroup, sizeof(g_bsApGroup), "%s", ApGroup);
+    return RETURN_OK;
+}
+
+INT wifi_getBandSteeringBandUtilizationThreshold(INT radioIndex, INT *pBuThreshold)
+{
+    if (!pBuThreshold || !valid_radio(radioIndex)) return RETURN_ERR;
+    *pBuThreshold = g_radio[radioIndex].buThreshold;
+    return RETURN_OK;
+}
+
+INT wifi_setBandSteeringBandUtilizationThreshold(INT radioIndex, INT buThreshold)
+{
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].buThreshold = buThreshold;
+    return RETURN_OK;
+}
+
+INT wifi_getBandSteeringRSSIThreshold(INT radioIndex, INT *pRssiThreshold)
+{
+    if (!pRssiThreshold || !valid_radio(radioIndex)) return RETURN_ERR;
+    *pRssiThreshold = g_radio[radioIndex].rssiThreshold;
+    return RETURN_OK;
+}
+
+INT wifi_setBandSteeringRSSIThreshold(INT radioIndex, INT rssiThreshold)
+{
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].rssiThreshold = rssiThreshold;
+    return RETURN_OK;
+}
+
+INT wifi_getBandSteeringPhyRateThreshold(INT radioIndex, INT *pPrThreshold)
+{
+    if (!pPrThreshold || !valid_radio(radioIndex)) return RETURN_ERR;
+    *pPrThreshold = g_radio[radioIndex].phyRateThreshold;
+    return RETURN_OK;
+}
+
+INT wifi_setBandSteeringPhyRateThreshold(INT radioIndex, INT prThreshold)
+{
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].phyRateThreshold = prThreshold;
+    return RETURN_OK;
+}
+
+INT wifi_getBandSteeringOverloadInactiveTime(INT radioIndex, INT *pPrThreshold)
+{
+    if (!pPrThreshold || !valid_radio(radioIndex)) return RETURN_ERR;
+    *pPrThreshold = g_radio[radioIndex].overloadInactiveTime;
+    return RETURN_OK;
+}
+
+INT wifi_setBandSteeringOverloadInactiveTime(INT radioIndex, INT prThreshold)
+{
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].overloadInactiveTime = prThreshold;
+    return RETURN_OK;
+}
+
+INT wifi_getBandSteeringIdleInactiveTime(INT radioIndex, INT *pPrThreshold)
+{
+    if (!pPrThreshold || !valid_radio(radioIndex)) return RETURN_ERR;
+    *pPrThreshold = g_radio[radioIndex].idleInactiveTime;
+    return RETURN_OK;
+}
+
+INT wifi_setBandSteeringIdleInactiveTime(INT radioIndex, INT prThreshold)
+{
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].idleInactiveTime = prThreshold;
+    return RETURN_OK;
+}
+
+INT wifi_getBandSteeringLog(INT record_index, ULONG *pSteeringTime, CHAR *pClientMAC,
+    INT *pSourceSSIDIndex, INT *pDestSSIDIndex, INT *pSteeringReason)
+{
+    return RETURN_ERR; /* no simulated steering events */
+}
+
+/* ------------------------------------------------------------------ */
+/*  Steering (csm/OpenWRT style)                                       */
+/* ------------------------------------------------------------------ */
+INT wifi_steering_setGroup(UINT steeringgroupIndex, wifi_steering_apConfig_t *cfg_2,
+                           wifi_steering_apConfig_t *cfg_5)             { return RETURN_OK; }
+INT wifi_steering_clientSet(UINT steeringgroupIndex, INT apIndex,
+    mac_address_t client_mac, wifi_steering_clientConfig_t *config)     { return RETURN_OK; }
+INT wifi_steering_clientRemove(UINT steeringgroupIndex, INT apIndex,
+    mac_address_t client_mac)                                           { return RETURN_OK; }
+INT wifi_steering_clientMeasure(UINT steeringgroupIndex, INT apIndex,
+    mac_address_t client_mac)                                           { return RETURN_OK; }
+INT wifi_steering_clientDisconnect(UINT steeringgroupIndex, INT apIndex,
+    mac_address_t client_mac, wifi_disconnectType_t type, UINT reason)  { return RETURN_OK; }
+INT wifi_steering_eventRegister(wifi_steering_eventCB_t event_cb)
+{
+    (void)event_cb;
+    return RETURN_OK;
+}
+INT wifi_steering_eventUnregister(void)                                 { return RETURN_OK; }
+
+/* ------------------------------------------------------------------ */
+/*  Push / apply helpers                                               */
+/* ------------------------------------------------------------------ */
+INT wifi_pushBridgeInfo(INT apIndex)                                    { return RETURN_OK; }
+INT wifi_pushChannel(INT radioIndex, UINT channel)
+{
+    if (!valid_radio(radioIndex)) return RETURN_ERR;
+    g_radio[radioIndex].channel = channel;
+    return RETURN_OK;
+}
+INT wifi_pushRadioChannel2(INT radioIndex, UINT channel, UINT channel_width_MHz,
+                           UINT csa_beacon_count)
+{
+    return wifi_pushChannel(radioIndex, channel);
+}
+INT wifi_pushChannelMode(INT radioIndex)                                { return RETURN_OK; }
+INT wifi_pushDefaultValues(INT radioIndex)                              { return RETURN_OK; }
+INT wifi_pushTxChainMask(INT radioIndex)                                { return RETURN_OK; }
+INT wifi_pushRxChainMask(INT radioIndex)                                { return RETURN_OK; }
+INT wifi_pushSSID(INT apIndex, CHAR *ssid)
+{
+    return wifi_setSSIDName(apIndex, ssid);
+}
+INT wifi_ifConfigUp(INT apIndex)                                        { return RETURN_OK; }
+INT wifi_setLED(INT radioIndex, BOOL enable)                            { return RETURN_OK; }
+
+/* ------------------------------------------------------------------ */
+/*  Misc reads / writes                                                */
+/* ------------------------------------------------------------------ */
+INT wifi_switchBand(char *interface_name, INT radioIndex, char *freqBand) { return RETURN_OK; }
+INT wifi_setPreferPrivateConnection(BOOL enable)                          { return RETURN_OK; }
+INT wifi_setRadioAtmEnable(INT radioIndex, BOOL enable)                   { return RETURN_OK; }
+INT wifi_setClientDetailedStatisticsEnable(INT radioIndex, BOOL enable)   { return RETURN_OK; }
+INT wifi_setApRadiusTransportInterface(UINT RadiusInterface)              { return RETURN_OK; }
+INT wifi_getSupportRatesBitmapControlFeature(BOOL *enable)
+{
+    if (!enable) return RETURN_ERR;
+    *enable = FALSE;
+    return RETURN_OK;
+}
+BOOL wifi_api_is_device_associated(int ap_index, char *mac)              { return FALSE; }
+
+INT wifi_getVAPTelemetry(UINT apIndex, wifi_VAPTelemetry_t *telemetry)
+{
+    if (!telemetry) return RETURN_ERR;
+    memset(telemetry, 0, sizeof(*telemetry));
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  DPP (all stubs)                                                    */
+/* ------------------------------------------------------------------ */
+INT wifi_dppInitiate(wifi_device_dpp_context_t *ctx)                    { return RETURN_OK; }
+INT wifi_dppReconfigInitiate(wifi_device_dpp_context_t *ctx)            { return RETURN_OK; }
+INT wifi_dppCancel(wifi_device_dpp_context_t *ctx)                      { return RETURN_OK; }
+INT wifi_dppCreateReconfigContext(INT dppVapIndex, CHAR *PrivateReconfigAccessKey,
+    void **reconf_ctx, char *reconf_pub_key)                            { return RETURN_OK; }
+INT wifi_dppCreateCSignIntance(INT dppVapIndex, CHAR *PrivateSigningKey,
+    void **csign_inst, unsigned char *sign_key_hash)                    { return RETURN_OK; }
+INT wifi_dppSendAuthCnf(wifi_device_dpp_context_t *ctx)                 { return RETURN_OK; }
+INT wifi_dppSendConfigResponse(wifi_device_dpp_context_t *ctx)          { return RETURN_OK; }
+INT wifi_dppSendReconfigAuthCnf(wifi_device_dpp_context_t *ctx)         { return RETURN_OK; }
+INT wifi_dpp_frame_received_callbacks_register(
+    wifi_dppAuthResponse_callback_t dppAuthCallback,
+    wifi_dppConfigRequest_callback_t dppConfigCallback,
+    wifi_dppConfigResult_callback_t dppConfigResultCallback,
+    wifi_dppReconfigAnnounce_callback_t dppReconfigAnnounceCallback,
+    wifi_dppReconfigAuthResponse_callback_t dppReconfigAuthResponseCallback) { return RETURN_OK; }
+INT wifi_dppStartReceivingTestFrame(unsigned char *sign_key_hash1,
+    unsigned char *sign_key_hash2)                                      { return RETURN_OK; }
+INT wifi_dppProcessAuthResponse(wifi_device_dpp_context_t *ctx)         { return RETURN_OK; }
+INT wifi_dppProcessConfigRequest(wifi_device_dpp_context_t *ctx)        { return RETURN_OK; }
+INT wifi_dppProcessConfigResult(wifi_device_dpp_context_t *ctx)         { return RETURN_OK; }
+INT wifi_dppProcessReconfigAnnouncement(UCHAR *frame, UINT len,
+    unsigned char *sign_key_hash)                                       { return RETURN_OK; }
+INT wifi_dppProcessReconfigAuthResponse(wifi_device_dpp_context_t *ctx) { return RETURN_OK; }
+
+/* ------------------------------------------------------------------ */
+/*  Callback registrations                                             */
+/* ------------------------------------------------------------------ */
+void wifi_newApAssociatedDevice_callback_register(wifi_newApAssociatedDevice_callback callback_proc)
+{
+    g_newAssoc_cb = callback_proc;
+}
+
+void wifi_apDeAuthEvent_callback_register(wifi_apDeAuthEvent_callback callback_proc)
+{
+    g_deAuth_cb = callback_proc;
+}
+
+void wifi_apDisassociatedDevice_callback_register(wifi_apDisassociatedDevice_callback callback_proc)
+{
+    g_disassoc_cb = callback_proc;
+}
+
+INT wifi_chan_eventRegister(wifi_chan_eventCB_t eventCb)
+{
+    g_chanEvent_cb = eventCb;
+    return RETURN_OK;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Misc deprecated / legacy                                           */
+/* ------------------------------------------------------------------ */
+void GetInterfaceName(char *interface_name, char *conf_file) { (void)interface_name; (void)conf_file; }
+
+INT wifi_getRadioUpTime2(INT radioIndex, ULONG *output)
+{
+    return wifi_getRadioUpTime(radioIndex, output);
+}
+
+INT wifi_setSupportRatesBitmapEnable(INT radioIndex, BOOL enable)       { return RETURN_OK; }
